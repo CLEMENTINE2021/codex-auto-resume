@@ -1,0 +1,61 @@
+# Codex Auto Resume GUI
+
+> **睡觉时额度刷新，再也不用熬夜等重置、也不怕额度白白浪费！**
+
+用 Codex 跑长任务时，最崩溃的痛点之一就是：  
+晚上额度耗尽，提示要到凌晨 3 点才重置；你总不能半夜定闹钟爬起来敲一句「继续」吧？等你早上 9 点醒来，早该跑完的任务还在原地干等，白白浪费了整整几个小时的窗口期。
+
+**Codex Auto Resume GUI** 就是一个跨平台桌面小工具：自动读取你账号的额度重置时间（`resets_at`），在你睡觉时**卡点自动续发消息唤醒 Codex 会话**，等你醒来，任务已经在跑甚至已经完成了。
+
+---
+
+## 核心功能
+
+- **睡眠值守 · 自动续跑**：读取 `rate_limits` 中的 `resets_at` 时间戳，自动加上缓冲秒数（默认 30s），到点自动调用 `codex exec resume` 续发提示词。
+- **多任务队列与实时倒计时**：支持同时排期多个会话，1 秒级刷新倒计时、任务状态和会话锁状态；支持立即发送（测试）、取消选中任务、清理已完成任务。
+- **精准会话检测**：支持「仅从选中会话检测刷新时间」，避免多账号同 `plan_type` 下 `rate_limits` 串台。
+- **过期时间预警 & 快捷按钮**：若检测到 `resets_at` 已过期，界面会标红提醒，并提供「设为 +1 分钟」「设为 +5 小时」快捷按钮。
+- **线程占用检测与防冲突提醒**：跨平台检测 `~/.codex/thread-writer-locks/<thread_id>.lock`（Windows 使用 `msvcrt.locking`，Linux/macOS 使用 `fcntl.flock`），实时显示 `空闲` / `占用中`；如果会话正在桌面端打开，避免盲目重发导致 `thread-store conflict`。
+- **自动重试 & 输出回显**：可配置缓冲秒数、最大重试次数（默认 1）与重试间隔（默认 20s）；日志记录 `stdout` 末尾 4 行与 `stderr` 摘要；遇到 `already has an active writer` 等锁冲突时跳过无效重试。
+- **实时搜索过滤**：按标题、会话 ID、`cwd` 快速检索最近 150 个非归档会话（只读模式访问 SQLite，不干扰 Codex 正常写入）。
+- **跨平台 & 无 `cc-switch` 也能用**：支持 Windows / Linux / macOS；优先读取 `~/.cc-switch/codex_oauth_auth.json`，不存在时自动回退到 `~/.codex/auth.json`。
+- **一键安装 Codex CLI & Node.js/npm**：启动自动检测是否安装 `codex` CLI，未安装时提供一键安装按钮，自动识别包管理器（`winget` / `brew` / `pacman -Syu` / `apt-get` / `dnf`）并在需要时自动请求管理员权限（UAC / `osascript` / `pkexec`）。
+- **桌面通知 & 配置持久化**：任务完成或失败时发送系统桌面通知（`notify-send` / `osascript` / PowerShell Toast）；关闭窗口自动保存配置到 `~/.codex/auto_resume_config.json`。
+
+---
+
+## 环境要求
+
+- Python 3.9+（自带 `tkinter`）
+- `codex` CLI（若未安装，可在 GUI 内点击一键安装）
+- 无第三方 Python 依赖，开箱即用
+
+## 快速开始
+
+```bash
+git clone [https://github.com/CLEMENTINE2021/codex-auto-resume.git](https://github.com/CLEMENTINE2021/codex-auto-resume.git)
+cd codex-auto-resume
+python3 codex_auto_resume_gui.py
+```
+
+Windows 用户直接双击或在终端运行：
+
+```powershell
+python codex_auto_resume_gui.py
+```
+
+## 使用提醒
+
+- **关闭桌面端对应会话窗口**：如果某个会话正在 ChatGPT/Codex 桌面端打开，会持有专属写入锁，导致 `codex exec resume` 报错 `thread-store conflict: thread <id> already has an active writer`。睡前记得关掉对应会话窗口（工具内状态会显示为 `空闲`）。
+- **防止电脑休眠**：确保夜间电脑不会进入深度睡眠（Windows 电源选项 / macOS `caffeinate` / Linux 电源管理）。
+
+## 打包为独立可执行文件（可选）
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --windowed --name codex-auto-resume codex_auto_resume_gui.py
+```
+
+## License
+
+MIT License

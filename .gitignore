@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.spec
+*.log
+.DS_Store
+Thumbs.db
+auto_resume_config.json
+auth.json
+codex_oauth_auth.json
