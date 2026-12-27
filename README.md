@@ -1,24 +1,31 @@
 # Codex Auto Resume GUI · Windows / macOS / Linux
 
-[English](README.en.md) · 简体中文
+[中文使用指南](#设置一条续聊任务) · [English guide](README.en.md) · [下载 / Download](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest)
 
-**Windows、macOS、Linux 三大桌面平台均提供独立可执行程序，无需另装 Python。** 界面支持中文和英文，默认跟随系统语言，可在右上角随时切换。
+**Codex 自动续聊**可以在额度重置后，自动向指定的 Codex 会话发送“继续”或自定义消息。你也可以设置倒计时或指定发送时间。界面默认跟随系统语言，右上角可切换中文和英文。
 
-tibo发两次连续重置，中间只隔1天时间，烦恼额度用不完？用这个工具在你睡觉的时候给codex发“继续”
+**Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-**Codex Auto Resume GUI** 是一个跨平台桌面工具：自动读取你账号的额度重置时间（`resets_at`），**在额度重置的时候自动续给 Codex 会话发消息**
+### [v1.2.0 · 任务队列 / Task queue](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.2.0)
 
-| 系统 | 下载最新版 | 启动方式 |
+主窗口按发送时间排列任务，用大号倒计时和加粗的会话名突出下一条消息。按 **Ctrl+N**，在一个窗口里选择会话、设置时间并填写消息。
+
+The queue lists tasks in send order. Large countdowns and bold session names make it easy to see what’s next. Press **Ctrl+N** to choose a session, set the time and write your message in one window.
+
+### 下载最新版 / Download the latest release
+
+| 系统 / OS | 下载 / Download | 启动 / Launch |
 | --- | --- | --- |
-| **Windows** | [Intel / AMD x64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.exe) · [ARM64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.exe) | 双击 `.exe` |
-| **macOS** | [Apple 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-arm64.zip) · [Intel 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-x64.zip) | 解压 ZIP，打开 `codex-auto-resume.app` |
-| **Linux** | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume) | 在下载目录运行 `chmod +x codex-auto-resume && ./codex-auto-resume` |
+| **Windows** | [Intel / AMD x64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.exe) · [ARM64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.exe) | 双击运行 / Run the EXE |
+| **macOS** | [Apple 芯片 / Apple silicon](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-arm64.zip) · [Intel](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-x64.zip) | 解压后打开 / Unzip and open the app |
+| **Linux** | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume) | `chmod +x codex-auto-resume && ./codex-auto-resume` |
 
-自动续聊需要安装并登录 Codex CLI。请确保程序能在 `PATH` 中找到 `codex`。
+三个平台均提供独立可执行程序，无需另装 Python。发送消息前请安装并登录 Codex CLI，确保程序能在 `PATH` 中找到 `codex`。
 
-[查看最新版本和启动说明](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest)
+The desktop builds include Python. To send messages, sign in to the Codex CLI and make sure `codex` is on your `PATH`.
 
 ---
+
 ## 设置一条续聊任务
 
 ![中文版任务队列示例](docs/main-zh.png)

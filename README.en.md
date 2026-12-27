@@ -2,7 +2,9 @@
 
 English · [简体中文](README.md)
 
-Schedule a follow-up message for an existing Codex session. Send it after a quota reset, after a countdown or at a specific local time.
+**Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
+
+**[What’s new in v1.2.0](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.2.0)** — The queue now fills the main window. Large countdowns and bold session names make it easy to see what’s next. Press **Ctrl+N** to choose a session, set the time and write your message in one window.
 
 [Download the latest release](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest). The desktop builds include Python and Tk. You need a signed-in Codex CLI on your PATH to send messages.
 
