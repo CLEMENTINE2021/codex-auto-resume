@@ -1,0 +1,177 @@
+"""Scrollable desktop task list with a different font for each column."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+import tkinter as tk
+from tkinter import font, ttk
+
+
+@dataclass(frozen=True)
+class QueueRow:
+    task_id: str
+    countdown: str
+    session: str
+    message: str
+    scheduled: str
+    account: str
+    status: str
+    lock: str
+    active: bool
+    urgent: bool
+    warning: bool
+
+
+class TaskQueue(ttk.Frame):
+    """Draw only visible rows. Preserve the selected task ID as the order changes."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.p = p = app.p
+        self.on_select = app._queue_buttons
+        self.on_open = app._details
+        self.rows = []
+        self.selected = None
+        self.offset = 0
+        self.row_height = p(59)
+        self.clock = font.Font(family=font.nametofont("TkFixedFont").actual("family"),
+                               size=-p(26), weight="bold")
+        self.title = font.Font(family=app.body[0], size=-p(16), weight="bold")
+        self.small = font.Font(font=app.small)
+        self.bold = font.Font(font=app.bold)
+        self.fit = lru_cache(maxsize=512)(self._fit)
+        self.heads = []
+        self.columnconfigure(2, weight=1)
+        self.rowconfigure(1, weight=1)
+        widths = [p(44), self.clock.measure("999:59:59") + p(22), p(150), p(184), p(114)]
+        for i, width in enumerate(widths):
+            self.columnconfigure(i, minsize=width)
+            header = tk.Label(self, relief="raised", bd=1, font=app.small, pady=p(3), width=1)
+            header.grid(row=0, column=i, sticky="nsew")
+            self.heads.append(header)
+        self.body = tk.Canvas(self, width=1, height=1, bd=0, bg="white", highlightthickness=0,
+                              takefocus=True)
+        self.body.grid(row=1, column=0, columnspan=5, sticky="nsew")
+        self.scroll = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
+        self.scroll.grid(row=1, column=5, sticky="ns")
+        self.body.bind("<Configure>", self._draw)
+        self.body.bind("<Button-1>", self._click)
+        self.body.bind("<Double-Button-1>", self._activate)
+        self.body.bind("<Return>", self.on_open)
+        for key, step in (("Up", -1), ("Down", 1), ("Prior", -1), ("Next", 1),
+                          ("Home", -1), ("End", 1)):
+            self.body.bind("<" + key + ">", lambda e, n=step: self._move(e.keysym, n))
+        self.body.bind("<MouseWheel>", lambda e: self._shift(-3 if e.delta > 0 else 3))
+        self.body.bind("<Button-4>", lambda e: self._shift(-3))
+        self.body.bind("<Button-5>", lambda e: self._shift(3))
+        self.localize(app.t)
+
+    def localize(self, t):
+        for label, key in zip(self.heads, (None, "countdown", "session_message", "time_account", "status")):
+            label.configure(text=t(key) if key else "#")
+        self.empty = t("empty")
+        self._draw()
+
+    def update_rows(self, rows):
+        if self.rows == rows:
+            return
+        self.rows = rows
+        if not any(row.task_id == self.selected for row in rows):
+            self.selected = None
+        self._draw()
+
+    def select(self, task_id, reveal=True):
+        self.selected = task_id
+        if task_id and reveal:
+            index = next(i for i, row in enumerate(self.rows) if row.task_id == task_id)
+            self.offset = min(index, max(self.offset, index - self._page() + 1))
+        self._draw()
+        self.on_select()
+
+    def _move(self, key, step):
+        if not self.rows:
+            return
+        index = next((i for i, row in enumerate(self.rows) if row.task_id == self.selected), -1)
+        if key in ("Home", "End"):
+            index = 0 if step < 0 else len(self.rows) - 1
+        elif index < 0:
+            index = self.offset
+        else:
+            index += step * (self._page() if key in ("Prior", "Next") else 1)
+        self.select(self.rows[max(0, min(index, len(self.rows)-1))].task_id)
+
+    def _click(self, event):
+        self.body.focus_set()
+        index = self.offset + event.y // self.row_height
+        self.select(self.rows[index].task_id if 0 <= index < len(self.rows) else None)
+
+    def _activate(self, event):
+        self._click(event)
+        if self.selected:
+            self.on_open(event)
+
+    def _page(self):
+        return max(1, self.body.winfo_height() // self.row_height)
+
+    def _shift(self, count):
+        self.offset += count
+        self._draw()
+
+    def _scroll(self, operation, value, units=None):
+        if operation == "moveto":
+            self.offset = round(float(value) * len(self.rows))
+            self._draw()
+        else:
+            self._shift(int(value) * (self._page() if units == "pages" else 1))
+
+    def _fit(self, font_name, text, width):
+        face = getattr(self, font_name)
+        if face.measure(text) <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if face.measure(text[:mid] + "…") <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + "…"
+
+    def _draw(self, event=None):
+        c, p = self.body, self.p
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1:
+            return
+        c.delete("all")
+        n, page = len(self.rows), self._page()
+        self.offset = max(0, min(self.offset, n-page))
+        self.scroll.set(self.offset / max(1, n), min(1, (self.offset + page) / max(1, n)))
+        if not n:
+            c.create_text(w//2, min(h//2, p(62)), text=self.empty, font=self.small, fill="#555")
+            return
+        x = [label.winfo_x() for label in self.heads] + [w]
+        for i, row in enumerate(self.rows[self.offset:self.offset + page + 1]):
+            y = i * self.row_height
+            selected = row.task_id == self.selected
+            bg = "#cde3fc" if selected else ("#f3f5f7" if (self.offset + i) % 2 else "white")
+            ink = "#101820" if row.active else "#636970"
+            muted = "#45515e" if selected else "#60686f"
+            clock_color = "#a44300" if row.urgent else "#123b6a"
+            c.create_rectangle(0, y, w, y+self.row_height, fill=bg, outline="")
+            center = y + self.row_height // 2
+            c.create_text(x[1]//2, center, text=row.task_id, font=self.small, fill=muted)
+            c.create_text((x[1]+x[2])//2, center, text=row.countdown,
+                          font=self.clock if row.active else self.small,
+                          fill=clock_color if row.active else muted)
+            for col, main, detail, name in (
+                    (2, row.session, row.message, "title"),
+                    (3, row.scheduled, row.account, "small"),
+                    (4, row.status, row.lock, "bold")):
+                width = x[col+1] - x[col] - p(16)
+                left = x[col] + p(8)
+                c.create_text(left, center - p(11), anchor="w", text=self.fit(name, main, width),
+                              font=getattr(self, name), fill="#a1271a" if col == 4 and row.warning else ink)
+                c.create_text(left, center + p(12), anchor="w", text=self.fit("small", detail, width),
+                              font=self.small, fill=muted)
+            c.create_line(0, y+self.row_height-1, w, y+self.row_height-1, fill="#d8dde1")
+        for pos in x[1:-1]:
+            c.create_line(pos, 0, pos, min(h, n*self.row_height), fill="#d8dde1")

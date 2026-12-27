@@ -18,10 +18,14 @@ Windows builds are unsigned. macOS builds use an ad hoc signature and have not b
 
 ## Schedule a message
 
-1. Choose **After reset** to wait for a detected reset plus a buffer (30 seconds by default). Use **Countdown** for a delay starting when you add the task, or **Date & time** for a local date and time.
-2. Write your message. The English default is “Continue”.
-3. Click **New task**, choose an account and search by session title, directory or ID. Confirm the send time and click **Add to queue**. **Send now** bypasses the schedule.
-4. Check **Queue** for the next countdown. Double-click a row to see the full message and session ID. Open **Activity** for logs.
+The queue shows the nearest deadline first, with finished tasks at the bottom. The countdown turns orange in the last minute. Each session title appears above a preview of its message.
+
+1. Click **Add task** (Ctrl+N). Choose an account and search for a session by title, directory or ID.
+2. Choose **After reset** for a detected reset plus a buffer (30 seconds by default), **Countdown** for a delay starting when you add the task, or **Date & time** for a local date and time.
+3. Write the message, check the send time and click **Add to queue**. **Send now** bypasses the schedule.
+4. Double-click a row or press Enter to see task details. Open **Activity** for logs.
+
+![Add task dialog](docs/add-en.png)
 
 **Keep the app open and the computer awake.** Closing the app cancels pending tasks. The CLI sends as the currently signed-in user. Choosing an account helps match reset data, but does not switch CLI accounts. Close the matching session in the desktop client to avoid a write conflict.
 
