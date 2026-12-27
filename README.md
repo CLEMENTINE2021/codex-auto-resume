@@ -54,7 +54,7 @@ python codex_auto_resume_gui.py
 
 ## 使用提醒
 
-- **关闭桌面端对应会话窗口**：如果某个会话正在 ChatGPT/Codex 桌面端打开，会持有专属写入锁，导致 `codex exec resume` 报错 `thread-store conflict: thread <id> already has an active writer`。睡前记得关掉对应会话窗口（工具内状态会显示为 `空闲`）。
+- **关闭桌面端对应会话窗口**：如果某个会话正在 ChatGPT/Codex 桌面端打开，会持有专属写入锁，导致 `codex exec resume` 报错 `thread-store conflict: thread <id> already has an active writer`。离开电脑前记得关掉对应会话窗口（工具内状态会显示为 `空闲`）。
 - **防止电脑休眠**：确保夜间电脑不会进入深度睡眠（Windows 电源选项 / macOS `caffeinate` / Linux 电源管理）。
 
 ## 打包为独立可执行文件（可选）
