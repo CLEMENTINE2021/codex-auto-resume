@@ -2,7 +2,7 @@
 
 tibo发两次连续重置，中间只隔1天时间，烦恼额度用不完？用这个工具在你睡觉的时候给codex发“继续”
 
-**Codex Auto Resume GUI** 就是一个跨平台桌面小工具：自动读取你账号的额度重置时间（`resets_at`），**自动续给 Codex 会话发消息**
+**Codex Auto Resume GUI** 是一个跨平台桌面工具：自动读取你账号的额度重置时间（`resets_at`），**自动续给 Codex 会话发消息**
 
 ---
 
