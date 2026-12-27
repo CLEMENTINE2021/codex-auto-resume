@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Codex 额度刷新自动续聊 GUI 工具（全功能优化版，跨平台，无需 cc-switch）。"""
+"""Schedule Codex CLI messages with a bilingual Tk desktop interface."""
 
 import base64
 import datetime
 import glob
 import json
+import math
 import os
 import pathlib
+import queue
 import shutil
 import sqlite3
 import subprocess
@@ -14,7 +16,11 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from collections import deque
+from functools import lru_cache
+from tkinter import font, messagebox, ttk
+
+from i18n import system_language, translate
 
 if os.name == "nt":
     import msvcrt
@@ -31,15 +37,15 @@ RUN_STATE_FILE = os.path.join(CODEX_DIR, "auto_resume_state.json")
 CONFIG_FILE = os.path.join(CODEX_DIR, "auto_resume_config.json")
 OAUTH_ACCOUNTS_FILE = os.path.join(CC_SWITCH_DIR, "codex_oauth_auth.json")
 
-TZ_LOCAL = datetime.datetime.now().astimezone().tzinfo
 
 DEFAULT_CONFIG = {
-    "text": "继续",
+    "text": None,
+    "language": "auto",
     "buffer_seconds": 30,
     "only_selected_session": False,
     "max_retries": 1,
     "retry_delay_seconds": 20,
-    "geometry": "920x700",
+    "geometry": "940x640",
 }
 
 
@@ -51,6 +57,8 @@ def load_config() -> dict:
                 data = json.load(f)
             if isinstance(data, dict):
                 cfg.update(data)
+                if "language" not in data and cfg["text"] == "继续":
+                    cfg["text"] = None
         except Exception:
             pass
     return cfg
@@ -73,14 +81,14 @@ def send_desktop_notification(title: str, message: str) -> None:
             if notify_send:
                 subprocess.Popen([notify_send, title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif sys.platform == "darwin":
-            script = f'display notification {json.dumps(message)} with title {json.dumps(title)}'
+            script = f'display notification {json.dumps(message, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}'
             subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif os.name == "nt":
             ps = (
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
                 "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-                f"$x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode({json.dumps(title)})) > $null;"
-                f"$x.Item(1).AppendChild($t.CreateTextNode({json.dumps(message)})) > $null;"
+                f"$x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode({json.dumps(title, ensure_ascii=False)})) > $null;"
+                f"$x.Item(1).AppendChild($t.CreateTextNode({json.dumps(message, ensure_ascii=False)})) > $null;"
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($t);"
                 "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Codex Auto Resume').Show($toast);"
             )
@@ -101,7 +109,7 @@ def decode_jwt_payload(token: str) -> dict:
 
 
 def fmt_ts(ts: int | float) -> str:
-    return datetime.datetime.fromtimestamp(ts, tz=TZ_LOCAL).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def get_live_auth_info() -> dict | None:
@@ -207,17 +215,27 @@ def load_recent_threads(limit: int = 150) -> list[dict]:
 
 
 def find_latest_reset_in_file(path: str | None, plan_type: str | None = None):
-    if not path or not os.path.exists(path):
+    if not path:
         return None
+    try:
+        stat = os.stat(path)
+        return _read_reset(path, plan_type, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=128)
+def _read_reset(path, plan_type, mtime_ns, size):
+    # Cache only reset metadata, never the session contents.
     latest = None
     try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
+        with open(path, "rb") as f:
             for line in f:
-                if '"rate_limits"' not in line:
+                if b'"rate_limits"' not in line:
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeError):
                     continue
                 rl = (obj.get("payload") or {}).get("rate_limits") or obj.get("rate_limits")
                 if not rl or rl.get("limit_id") != "codex" or not rl.get("primary"):
@@ -240,13 +258,23 @@ def find_latest_reset_in_file(path: str | None, plan_type: str | None = None):
     return latest
 
 
-def detect_next_reset(rollout_path: str | None, plan_type: str | None, only_selected_session: bool = False):
+def detect_next_reset(rollout_path: str | None, plan_type: str | None, only_selected_session: bool = False, cancelled=lambda: False):
     info = find_latest_reset_in_file(rollout_path, plan_type)
     if info or only_selected_session:
         return info
-    files = sorted(glob.glob(SESSIONS_GLOB, recursive=True), key=os.path.getmtime, reverse=True)
+    files = []
+    for path in glob.iglob(SESSIONS_GLOB, recursive=True):
+        if cancelled():
+            return None
+        try:
+            files.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    files.sort(reverse=True)
     best = None
-    for path in files[:50]:
+    for _, path in files[:50]:
+        if cancelled():
+            return None
         cand = find_latest_reset_in_file(path, plan_type)
         if cand and (best is None or cand["recorded_at"] > best["recorded_at"]):
             best = cand
@@ -295,7 +323,7 @@ def is_thread_locked(thread_id: str) -> bool:
         return False
 
 
-def run_command_elevated(cmd: list[str]) -> tuple[int, str, str]:
+def run_command_elevated(cmd: list[str], language="en") -> tuple[int, str, str]:
     if os.name == "nt":
         exe = cmd[0]
         args = " ".join(f'"{a}"' for a in cmd[1:])
@@ -333,7 +361,7 @@ def run_command_elevated(cmd: list[str]) -> tuple[int, str, str]:
             check=False,
         )
         return res.returncode, res.stdout or "", res.stderr or ""
-    return 127, "", "未找到 pkexec，请在终端中使用 sudo 手动执行。"
+    return 127, "", translate(language, "no_pkexec")
 
 
 def detect_node_install_command() -> tuple[list[str], bool] | None:
@@ -369,563 +397,1054 @@ class ScheduledTask:
         self.target_ts = target_ts
         self.max_retries = max_retries
         self.retry_delay = retry_delay
-        self.status = "等待中"
+        self.status = "waiting"
         self.stop_event = threading.Event()
-        self.state_key = f"{account_email}:{thread['id']}:{target_ts}"
+        self.state_key = f"{account_email}:{thread['id']}:{int(target_ts)}"
+
+
+BG, CARD, LINE = "#f3f5fa", "#ffffff", "#dfe4ee"
+INK, MUTED, PRIMARY = "#18233c", "#586780", "#5046cf"
+SOFT, GREEN, RED = "#eeedff", "#08775a", "#ba3648"
+FINAL = {"done", "failed", "cancelled"}
+STATE_LOCK = threading.Lock()
+
+
+def duration(seconds):
+    hours, remaining = divmod(max(0, math.ceil(seconds)), 3600)
+    minutes, seconds = divmod(remaining, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def target_time(mode, now, *, reset=None, delay=0, clock=(0, 0, 0), date=""):
+    """Convert the displayed fields to a local timestamp or a translated error key."""
+    if mode == "reset":
+        if not 0 <= delay <= 600:
+            return None, "invalid_buffer"
+        if not reset:
+            return None, "no_reset"
+        if reset <= now:
+            return None, "expired"
+        return reset + delay, None
+    hour, minute, second = clock
+    if not (0 <= minute < 60 and 0 <= second < 60 and 0 <= hour <= 999):
+        return None, "invalid_timer" if mode == "timer" else "invalid_time"
+    if mode == "timer":
+        seconds = hour * 3600 + minute * 60 + second
+        return (now + seconds, None) if seconds else (None, "invalid_timer")
+    try:
+        dt = datetime.datetime.strptime(date, "%Y-%m-%d").replace(hour=hour, minute=minute, second=second)
+        stamp = int(dt.timestamp())
+        if datetime.datetime.fromtimestamp(stamp) != dt:
+            raise ValueError
+    except (ValueError, OverflowError, OSError):
+        return None, "invalid_time"
+    return (stamp, None) if stamp > now else (None, "past")
 
 
 class CodexAutoResumeApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.cfg = load_config()
-        self.root.title("Codex 额度刷新自动续聊 (全功能版)")
-        self.root.geometry(self.cfg.get("geometry", "920x700"))
-        self.root.minsize(780, 580)
-
-        self.accounts: list[dict] = []
-        self.all_threads: list[dict] = []
-        self.filtered_threads: list[dict] = []
-        self.tasks: dict[str, ScheduledTask] = {}
+        self.system_lang = system_language()
+        self.preference = self.cfg.get("language", "auto")
+        if self.preference not in ("en", "zh", "auto"):
+            self.preference = "auto"
+        self.lang = self.system_lang if self.preference == "auto" else self.preference
+        self.tasks = {}
         self.task_counter = 0
-
+        self.history = deque(maxlen=300)
+        self.events = queue.SimpleQueue()
+        self.dialog = self.log_window = None
+        self.accounts, self.all_threads, self.filtered_threads = [], [], []
+        self.last_account = self.last_thread = None
+        self.cli_state = "waiting_cli"
+        self.installing = None
+        self.data_version = self.scan_version = 0
+        self.scan_pending = None
+        self.scanning = False
+        self.reset_info = None
+        self.checking = False
+        self.labels = []
+        self.default_prompt = self.cfg["text"] is None
+        self.language_var = tk.StringVar(value=self.preference)
+        self.mode = tk.StringVar(value="reset")
+        self.buffer_var = tk.StringVar(value=str(self.cfg["buffer_seconds"]))
+        self.only_selected_var = tk.BooleanVar(value=self.cfg["only_selected_session"])
+        self.timer = [tk.StringVar(value=v) for v in ("00", "05", "00")]
+        later = datetime.datetime.now() + datetime.timedelta(minutes=10)
+        self.date = tk.StringVar(value=later.date().isoformat())
+        self.clock = [tk.StringVar(value=v) for v in later.strftime("%H %M %S").split()]
+        self._style()
+        self.root.configure(bg=BG)
+        self.root.minsize(self.p(810), self.p(562))
+        geometry = self.cfg["geometry"]
+        if geometry == DEFAULT_CONFIG["geometry"]:
+            geometry = f"{self.p(940)}x{self.p(640)}"
+        try:
+            root.geometry(geometry)
+        except tk.TclError:
+            root.geometry(DEFAULT_CONFIG["geometry"])
         self._build_ui()
-        self.refresh_data()
-        self.root.after(200, self._check_codex_on_startup)
-        self.root.after(3000, self._periodic_status_tick)
+        self._language_changed()
+        self._tick()
+        self._background(find_codex_executable, self._cli_checked)
+        self._poll()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    def t(self, key, *args):
+        return translate(self.lang, key, *args)
+
+    def _background(self, work, done):
+        # Only the main thread touches Tk. Results from closed windows are disposable.
+        def worker():
+            try:
+                result = work()
+            except Exception as exc:
+                result = exc
+            self.events.put((done, (result,)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll(self):
+        for _ in range(50):
+            try:
+                callback, args = self.events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(*args)
+            except Exception:
+                self.root.report_callback_exception(*sys.exc_info())
+        self.poll_id = self.root.after(65, self._poll)
+
+    def p(self, size):
+        return round(size * self.scale)
+
+    def _style(self):
+        root = self.root
+        self.scale = max(1, min(root.winfo_fpixels("1i") / 96,
+                                root.winfo_screenwidth() / 850, root.winfo_screenheight() / 640))
+        p = self.p
+        family = font.nametofont("TkDefaultFont").actual("family")
+        if sys.platform == "win32":
+            family = "Segoe UI"
+        elif sys.platform.startswith("linux") and "Noto Sans CJK SC" in font.families():
+            family = "Noto Sans CJK SC"
+        self.body = (family, -p(14))
+        self.small = (family, -p(13))
+        self.bold = (family, -p(14), "bold")
+        self.heading = (family, -p(17), "bold")
+        self.title = (family, -p(22), "bold")
+        self.number = (family, -p(19), "bold")
+        root.option_add("*Font", self.body)
+        root.option_add("*TCombobox*Listbox.font", self.body)
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", background=CARD, foreground=INK, font=self.body)
+        for name, color, bg, hover, border in (
+            ("TButton", INK, CARD, BG, LINE),
+            ("Primary.TButton", CARD, PRIMARY, "#3e35b6", PRIMARY),
+            ("Quiet.TButton", PRIMARY, CARD, SOFT, CARD),
+            ("Soft.TButton", PRIMARY, SOFT, "#e2e1ff", SOFT),
+        ):
+            style.configure(name, padding=(p(12), p(6)), width=0, font=self.bold,
+                            foreground=color, background=bg, bordercolor=border,
+                            lightcolor=bg, darkcolor=bg, relief="flat", focuscolor=border)
+            style.map(name, foreground=[("disabled", "#99a4b8")],
+                      **{part: [("disabled", BG), ("active", hover)] for part in
+                         ("background", "lightcolor", "darkcolor")},
+                      bordercolor=[("disabled", LINE), ("active", PRIMARY)])
+        style.configure("Primary.TButton", padding=(p(20), p(8)))
+        style.configure("Quiet.TButton", padding=(p(8), p(3)))
+        style.configure("Soft.TButton", padding=(p(9), p(4)))
+        style.configure("Segment.TRadiobutton", background=BG, foreground=MUTED,
+                        font=self.small, padding=(p(8), p(6)), anchor="center", focuscolor=BG)
+        style.layout("Segment.TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
+            ("Radiobutton.focus", {"sticky": "nswe", "children": [
+                ("Radiobutton.label", {"sticky": "nswe"})]})]})])
+        style.map("Segment.TRadiobutton", background=[("selected", PRIMARY), ("active", "#e1e5f4")],
+                  foreground=[("selected", CARD), ("active", PRIMARY)])
+        for cls in ("TSpinbox", "TEntry", "TCombobox"):
+            style.configure(cls, padding=p(6), arrowsize=p(14), bordercolor=LINE, arrowcolor=MUTED,
+                            background=BG, fieldbackground=CARD, lightcolor=CARD, darkcolor=CARD)
+            style.map(cls, bordercolor=[("focus", PRIMARY)], fieldbackground=[("readonly", CARD)],
+                      foreground=[("readonly", INK)], selectbackground=[("readonly", CARD)],
+                      selectforeground=[("readonly", INK)])
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure("Treeview", background=CARD, fieldbackground=CARD, rowheight=p(35),
+                        foreground=INK, font=self.small, borderwidth=0)
+        style.map("Treeview", background=[("selected", SOFT)], foreground=[("selected", PRIMARY)])
+        style.configure("Treeview.Heading", font=self.small, foreground=MUTED, background=BG,
+                        relief="flat", padding=(p(4), p(6)), borderwidth=0)
+        style.map("Treeview.Heading", background=[("active", BG)])
+        style.configure("Vertical.TScrollbar", arrowsize=p(12), borderwidth=0,
+                        troughcolor=CARD, background=LINE, lightcolor=LINE, darkcolor=LINE)
+
+    def _label(self, parent, key=None, **kwargs):
+        opts = dict(bg=parent["bg"], fg=INK, font=self.body, bd=0, padx=0, pady=0, anchor="w")
+        opts.update(kwargs)
+        widget = tk.Label(parent, **opts)
+        if key:
+            widget.configure(text=self.t(key))
+            if widget.winfo_toplevel() == self.root:
+                self.labels.append((widget, key))
+        return widget
+
+    def _button(self, parent, key, command, style="TButton"):
+        widget = ttk.Button(parent, text=self.t(key), command=command, style=style)
+        if widget.winfo_toplevel() == self.root:
+            self.labels.append((widget, key))
+        return widget
+
+    def _segments(self, parent, keys, var, command):
+        bar = tk.Frame(parent, bg=BG)
+        for i, key in enumerate(keys):
+            bar.columnconfigure(i, weight=1, uniform="buttons")
+            b = ttk.Radiobutton(bar, value=key, text=self.t(key), variable=var,
+                                style="Segment.TRadiobutton", command=command)
+            b.grid(row=0, column=i, sticky="nsew")
+            self.labels.append((b, key))
+        return bar
+
+    def _panel(self, parent):
+        # Draw the outline once per resize. Widgets inside remain native Tk controls.
+        p = self.p
+        canvas = tk.Canvas(parent, bg=BG, bd=0, highlightthickness=0, width=1, height=1)
+        frame = tk.Frame(canvas, bg=CARD)
+        frame.place(x=p(12), y=p(12), relwidth=1, relheight=1, width=-p(24), height=-p(24))
+
+        def resize(event):
+            w, h, r = event.width - 1, event.height - 1, p(13)
+            canvas.delete("panel")
+            canvas.create_polygon(r, 1, w-r, 1, w, 1, w, r, w, h-r, w, h, w-r, h,
+                                  r, h, 1, h, 1, h-r, 1, r, 1, 1, r, 1,
+                                  smooth=True, fill=CARD, outline=LINE, tags="panel")
+        canvas.bind("<Configure>", resize)
+        return canvas, frame
+
+    def _icon(self, parent, kind):
+        p = self.p
+        size = 36 if kind == "brand" else 22
+        icon = tk.Canvas(parent, bg=parent["bg"], width=p(size), height=p(size), highlightthickness=0)
+        icon.pack(side="left", padx=(0, p(9)))
+        if kind == "brand":
+            icon.create_oval(0, 0, p(36), p(36), fill=PRIMARY, outline="")
+            icon.create_arc(p(8), p(8), p(28), p(28), start=130, extent=278,
+                            style="arc", outline=CARD, width=p(2))
+            icon.create_polygon(p(23), p(6), p(28), p(13), p(19), p(13), fill=CARD)
+            icon.create_line(p(18), p(12), p(18), p(18), p(23), p(21), width=p(2), fill=CARD)
+        elif kind == "when_title":
+            icon.create_oval(p(2), p(2), p(20), p(20), outline=PRIMARY, width=p(2))
+            icon.create_line(p(11), p(5), p(11), p(11), p(15), p(14), width=p(2), fill=PRIMARY)
+        elif kind == "prompt":
+            icon.create_polygon(*map(p, (2, 3, 20, 3, 20, 16, 10, 16, 5, 20, 5, 16, 2, 16)),
+                                fill="", outline=PRIMARY, width=p(2), joinstyle="round")
+            for x in (7, 11, 15):
+                icon.create_oval(p(x-1), p(9), p(x+1), p(11), fill=PRIMARY, outline="")
+        else:
+            for y in (5, 11, 17):
+                icon.create_line(p(2), p(y), p(5), p(y), fill=PRIMARY, width=p(2))
+                icon.create_line(p(8), p(y), p(20), p(y), fill=PRIMARY, width=p(2))
+
+    def _section(self, parent, key):
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x")
+        self._icon(row, key)
+        self._label(row, key, font=self.heading).pack(side="left")
+        return row
+
     def _build_ui(self):
-        pad = {"padx": 10, "pady": 5}
+        p = self.p
+        page = tk.Frame(self.root, bg=BG)
+        page.pack(fill="both", expand=True, padx=p(22), pady=p(16))
+        page.columnconfigure((0, 1), weight=1, uniform="cards")
+        page.rowconfigure(1, minsize=p(265))
+        page.rowconfigure(2, weight=1)
+        head = tk.Frame(page, bg=BG)
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, p(16)))
+        self._icon(head, "brand")
+        self._label(head, "app", font=self.title).pack(side="left")
+        langs = self._segments(head, ("auto", "zh", "en"), self.language_var, self._language_changed)
+        langs.pack(side="right", padx=(p(16), 0))
+        self.install_btn = self._button(head, "install", self.install_codex_cli, "Soft.TButton")
+        self.cli_label = self._label(head, font=self.small)
+        self.cli_label.pack(side="right")
+        left, time_box = self._panel(page)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, p(7)))
+        right, prompt = self._panel(page)
+        right.grid(row=1, column=1, sticky="nsew", padx=(p(7), 0))
+        time_box = self._inner(time_box)
+        prompt = self._inner(prompt)
+        time_title = self._section(time_box, "when_title")
+        self._label(time_title, "local", font=self.small, fg=MUTED).pack(side="right", pady=self.p(5))
+        self._segments(time_box, ("reset", "timer", "custom"), self.mode, self._show_mode).pack(
+            fill="x", pady=(p(14), p(8)))
+        self.preview = self._label(time_box, font=self.small, fg=MUTED, anchor="w")
+        self.preview.pack(side="bottom", fill="x", pady=(p(3), p(4)))
+        self.fields = tk.Frame(time_box, bg=CARD)
+        self.fields.pack(fill="both", expand=True)
+        for var in (self.buffer_var, self.date, *self.timer, *self.clock):
+            var.trace_add("write", lambda *_: self._preview())
+        title = self._section(prompt, "prompt")
+        self._button(title, "reset_prompt", self._default_message, "Quiet.TButton").pack(side="right")
+        actions = tk.Frame(prompt, bg=CARD)
+        actions.pack(side="bottom", fill="x", pady=(p(12), 0))
+        self._button(actions, "options", self._settings).pack(side="left")
+        self.new_btn = self._button(actions, "new", self._new_task, "Primary.TButton")
+        self.new_btn.pack(side="right")
+        self.message = tk.Text(prompt, width=1, height=2, bg="#fafbfe", fg=INK, bd=0,
+                               highlightthickness=1, highlightcolor=PRIMARY, highlightbackground=LINE,
+                               font=(self.body[0], -p(16)), padx=p(12), pady=p(10), wrap="word",
+                               undo=True, insertbackground=PRIMARY)
+        self.message.pack(fill="both", expand=True, pady=(p(10), 0))
+        self.message.insert("1.0", self.cfg["text"] or "")
+        self.message.edit_modified(False)
+        self.message.bind("<<Modified>>", self._message_changed)
+        bottom, queue_box = self._panel(page)
+        bottom.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(p(14), 0))
+        queue_box = self._inner(queue_box)
+        tools = self._section(queue_box, "queue")
+        self.next_label = self._label(tools, fg=PRIMARY, font=self.bold)
+        self.next_label.pack(side="left", padx=p(14))
+        self._button(tools, "log", self._open_log).pack(side="right")
+        self.clear_btn = self._button(tools, "clear", self.clear_finished_tasks, "Quiet.TButton")
+        self.cancel_btn = self._button(tools, "cancel", self.cancel_selected_task, "Quiet.TButton")
+        self.clear_btn.pack(side="right", padx=p(4))
+        self.cancel_btn.pack(side="right")
+        self.queue_frame = tk.Frame(queue_box, bg=CARD)
+        self.queue_frame.pack(fill="both", expand=True, pady=(p(12), 0))
+        self.q_columns = (("target", 137), ("countdown", 104), ("session", 176), ("prompt", 147),
+                          ("status", 88), ("lock", 89))
+        self.queue_listing = tk.Frame(self.queue_frame, bg=CARD)
+        self.q_tree = self._table(self.queue_listing, self.q_columns)
+        self.table_font = font.Font(font=self.small)
+        self._shorten = lru_cache(maxsize=256)(self._fit_text)
+        self.q_tree.tag_configure("done", foreground=GREEN)
+        self.q_tree.tag_configure("failed", foreground=RED)
+        self.q_tree.tag_configure("cancelled", foreground=MUTED)
+        self.q_tree.bind("<<TreeviewSelect>>", lambda _: self._queue_buttons())
+        self.q_tree.bind("<Double-1>", self._details)
+        self.q_tree.bind("<Return>", self._details)
+        self.empty = tk.Frame(self.queue_frame, bg=CARD)
+        mark = tk.Canvas(self.empty, width=p(54), height=p(54), bg=CARD, highlightthickness=0)
+        mark.pack(pady=(0, p(9)))
+        mark.create_oval(0, 0, p(54), p(54), fill=SOFT, outline="")
+        mark.create_rectangle(p(15), p(16), p(39), p(37), outline=PRIMARY, width=p(2))
+        mark.create_line(p(15), p(22), p(39), p(22), fill=PRIMARY, width=p(2))
+        for x in (21, 33):
+            mark.create_line(p(x), p(12), p(x), p(19), fill=PRIMARY, width=p(2))
+        mark.create_line(p(22), p(29), p(26), p(33), p(33), p(26), fill=PRIMARY, width=p(2))
+        self._label(self.empty, "no_tasks", font=self.heading, anchor="center").pack()
+        self._label(self.empty, "get_started", fg=MUTED, anchor="center").pack(pady=p(6))
 
-        # 1. 账号选择
-        acc_frame = ttk.LabelFrame(self.root, text="1. 选择账号")
-        acc_frame.pack(fill="x", **pad)
+    def _inner(self, parent):
+        frame = tk.Frame(parent, bg=CARD)
+        frame.pack(fill="both", expand=True, padx=self.p(9), pady=self.p(5))
+        return frame
 
-        self.acc_var = tk.StringVar()
-        self.acc_combo = ttk.Combobox(acc_frame, textvariable=self.acc_var, state="readonly", width=60)
-        self.acc_combo.pack(side="left", fill="x", expand=True, padx=8, pady=6)
-        self.acc_combo.bind("<<ComboboxSelected>>", lambda e: self.on_selection_change())
+    def _table(self, parent, columns):
+        table = ttk.Treeview(parent, columns=[key for key, _ in columns], height=1,
+                             show="headings", selectmode="browse")
+        scroll = ttk.Scrollbar(parent, command=table.yview)
+        def on_scroll(first, last):
+            scroll.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.pack_forget()
+            elif not scroll.winfo_manager():
+                scroll.pack(side="right", fill="y", before=table)
+        table.configure(yscrollcommand=on_scroll)
+        for key, width in columns:
+            table.column(key, width=self.p(width), minwidth=self.p(36), anchor="w")
+            table.heading(key, text=self.t(key), anchor="w")
+        table.pack(fill="both", expand=True)
+        return table
 
-        self.only_selected_var = tk.BooleanVar(value=bool(self.cfg.get("only_selected_session", False)))
-        ttk.Checkbutton(
-            acc_frame,
-            text="仅从选中会话检测刷新时间",
-            variable=self.only_selected_var,
-            command=self.on_selection_change,
-        ).pack(side="left", padx=6)
+    def _message_changed(self, event):
+        if self.message.edit_modified():
+            self.default_prompt = False
+            self.message.edit_modified(False)
 
-        ttk.Button(acc_frame, text="刷新列表", command=self.refresh_data).pack(side="right", padx=8, pady=6)
+    def _default_message(self):
+        self.default_prompt = True
+        self.message.delete("1.0", "end")
+        self.message.insert("1.0", self.t("default"))
+        self.message.edit_modified(False)
 
-        # 2. 会话列表 + 搜索
-        th_frame = ttk.LabelFrame(self.root, text="2. 选择会话（支持标题 / ID / 目录搜索）")
-        th_frame.pack(fill="both", expand=True, **pad)
+    def _language_changed(self):
+        self.preference = self.language_var.get()
+        self.lang = self.system_lang if self.preference == "auto" else self.preference
+        self.root.title(self.t("app"))
+        for widget, key in self.labels:
+            widget.configure(text=self.t(key))
+        for key, _ in self.q_columns:
+            self.q_tree.heading(key, text=self.t(key))
+        if self.default_prompt:
+            self._default_message()
+        self._show_mode()
+        self._render_cli()
+        self._render_queue()
+        if self.log_window:
+            self.log_window.title(self.t("log"))
+            self._render_log()
 
-        search_bar = ttk.Frame(th_frame)
-        search_bar.pack(fill="x", padx=8, pady=(6, 2))
-        ttk.Label(search_bar, text="搜索:").pack(side="left")
+    def _show_mode(self):
+        for child in self.fields.winfo_children():
+            child.destroy()
+        p = self.p
+        # The field controls are rebuilt on a mode/language change, unlike persistent controls.
+        box = tk.Frame(self.fields, bg=CARD)
+        box.place(relx=0, rely=.5, anchor="w", relwidth=1)
+        mode = self.mode.get()
+        if mode == "reset":
+            self._label(box, text=self.t("delay"), font=self.body).pack(side="left")
+            ttk.Spinbox(box, from_=0, to=600, textvariable=self.buffer_var, width=4,
+                        justify="center", font=self.number).pack(side="left", padx=p(10))
+            self._label(box, text=self.t("seconds"), fg=MUTED).pack(side="left")
+        else:
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x", pady=(0, p(6)))
+            if mode == "timer":
+                self._label(row, text=self.t("starts"), font=self.small, fg=MUTED).pack(side="left")
+                for key, h, m in (("five_hours", 5, 0), ("one_min", 0, 1)):
+                    ttk.Button(row, text=self.t(key), style="Soft.TButton",
+                               command=lambda h=h, m=m: self._preset(h, m)).pack(side="right", padx=p(2))
+            else:
+                dates = [(datetime.date.today() + datetime.timedelta(days=i)).isoformat() for i in range(31)]
+                ttk.Combobox(row, textvariable=self.date, values=dates, width=11).pack(side="left")
+                for key, day in (("tomorrow", dates[1]), ("today", dates[0])):
+                    ttk.Button(row, text=self.t(key), style="Soft.TButton",
+                               command=lambda d=day: self.date.set(d)).pack(side="right", padx=p(2))
+            clock = tk.Frame(box, bg=CARD)
+            clock.pack(fill="x")
+            values = self.timer if mode == "timer" else self.clock
+            for i, (name, var) in enumerate(zip(("hour", "minute", "second"), values)):
+                maximum = (999 if mode == "timer" else 23) if i == 0 else 59
+                clock.columnconfigure(i * 2, weight=1, uniform="numbers")
+                spin = ttk.Spinbox(clock, from_=0, to=maximum, format="%02.0f", wrap=True,
+                                   textvariable=var, width=3, justify="center", font=self.number)
+                spin.grid(row=0, column=i*2, sticky="ew")
+                self._label(clock, text=self.t(name), fg=MUTED).grid(row=0, column=i*2+1, padx=p(6))
+        self._preview()
+
+    def _preset(self, hours, minutes):
+        for var, value in zip(self.timer, (hours, minutes, 0)):
+            var.set(f"{value:02d}")
+
+    def _time(self):
+        mode = self.mode.get()
+        if mode == "reset":
+            if self.checking:
+                return None, "detecting"
+            try:
+                delay = int(self.buffer_var.get())
+            except ValueError:
+                return None, "invalid_buffer"
+            reset = self.reset_info["resets_at"] if self.reset_info else None
+            return target_time(mode, time.time(), reset=reset, delay=delay)
+        try:
+            clock = [int(v.get()) for v in (self.timer if mode == "timer" else self.clock)]
+        except ValueError:
+            return None, "invalid_timer" if mode == "timer" else "invalid_time"
+        return target_time(mode, time.time(), clock=clock, date=self.date.get())
+
+    def _preview(self):
+        stamp, error = self._time()
+        if self.mode.get() == "reset":
+            self.preview.configure(text=self.t("detect_hint"), fg=MUTED, font=self.small)
+        else:
+            self.preview.configure(text=self.t(error) if error else self.t("sending_at", fmt_ts(stamp)),
+                                   fg=RED if error else PRIMARY, font=self.bold)
+        if self.dialog:
+            if not self._selected_thread():
+                error = "select"
+            self.dialog_time.configure(text=self.t(error) if error else self.t("sending_at", fmt_ts(stamp)),
+                                       fg=(MUTED if error in ("select", "detecting") else RED) if error else PRIMARY)
+            self.add_btn.configure(state="disabled" if error else "normal")
+            self.now_btn.configure(state="normal" if self._selected_thread() else "disabled")
+
+    def _window(self, title, width, height, modal=True):
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title(title)
+        win.configure(bg=CARD)
+        w, h = self.p(width), self.p(height)
+        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width()-w)//2)
+        y = max(0, self.root.winfo_rooty() + (self.root.winfo_height()-h)//2)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.minsize(w, h)
+        win.transient(self.root)
+        win.deiconify()
+        if modal:
+            win.grab_set()
+        win.bind("<Escape>", lambda _: win.destroy())
+        return win
+
+    def _settings(self):
+        win = self._window(self.t("options"), 438, 255)
+        box = tk.Frame(win, bg=CARD)
+        box.pack(fill="both", expand=True, padx=self.p(22), pady=self.p(20))
+        selected = tk.BooleanVar(value=self.only_selected_var.get())
+        ttk.Checkbutton(box, text=self.t("scope"), variable=selected).pack(anchor="w", pady=(0, self.p(9)))
+        fields = []
+        for key, setting, start, end in (("retries", "max_retries", 0, 5),
+                                        ("interval", "retry_delay_seconds", 5, 300)):
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x", pady=self.p(5))
+            self._label(row, key).pack(side="left")
+            var = tk.StringVar(value=str(self.cfg[setting]))
+            ttk.Spinbox(row, textvariable=var, width=5, from_=start, to=end).pack(side="right")
+            fields.append(var)
+
+        def save():
+            try:
+                retries, delay = [int(v.get()) for v in fields]
+                if not (0 <= retries <= 5 and 5 <= delay <= 300):
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning(self.t("options"), self.t("invalid_options"), parent=win)
+                return
+            self.only_selected_var.set(selected.get())
+            self.cfg.update(max_retries=retries, retry_delay_seconds=delay)
+            win.destroy()
+
+        actions = tk.Frame(box, bg=CARD)
+        actions.pack(side="bottom", fill="x")
+        self._button(actions, "save", save, "Primary.TButton").pack(side="right")
+        self._button(actions, "back", win.destroy, "Quiet.TButton").pack(side="right", padx=self.p(10))
+
+    def _new_task(self):
+        if self.dialog:
+            self.dialog.lift()
+            return
+        if not self.message.get("1.0", "end-1c").strip():
+            self.message.focus_set()
+            messagebox.showwarning(self.t("warning"), self.t("no_text"), parent=self.root)
+            return
+        p = self.p
+        win = self.dialog = self._window(self.t("new_title"), 760, 544)
+        win.protocol("WM_DELETE_WINDOW", self._close_dialog)
+        win.bind("<Escape>", lambda _: self._close_dialog())
+        panel = tk.Frame(win, bg=CARD)
+        panel.pack(fill="both", expand=True, padx=p(20), pady=p(18))
+        row = tk.Frame(panel, bg=CARD)
+        row.pack(fill="x")
+        self._label(row, "account", font=self.bold).pack(side="left")
+        self.refresh = self._button(row, "refresh", self.refresh_data)
+        self.refresh.pack(side="right")
+        self.acc_combo = ttk.Combobox(row, state="readonly", width=20)
+        self.acc_combo.pack(side="left", fill="x", expand=True, padx=p(12))
+        self.acc_combo.bind("<<ComboboxSelected>>", self.on_selection_change)
+        row = tk.Frame(panel, bg=CARD)
+        row.pack(fill="x", pady=(p(16), p(9)))
+        self._label(row, "sessions", font=self.heading).pack(side="left")
         self.search_var = tk.StringVar()
+        self._button(row, "clear_search", lambda: self.search_var.set(""), "Quiet.TButton").pack(side="right")
+        search = ttk.Entry(row, textvariable=self.search_var, width=20)
+        search.pack(side="right", padx=p(8))
+        self._label(row, "search", fg=MUTED, font=self.small).pack(side="right")
         self.search_var.trace_add("write", lambda *_: self._apply_thread_filter())
-        ttk.Entry(search_bar, textvariable=self.search_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(search_bar, text="清空", command=lambda: self.search_var.set("")).pack(side="left")
+        footer = tk.Frame(panel, bg=CARD)
+        footer.pack(side="bottom", fill="x", pady=(p(12), 0))
+        self.add_btn = self._button(footer, "queue_add", self.add_task_to_queue, "Primary.TButton")
+        self.add_btn.pack(side="right")
+        self.now_btn = self._button(footer, "now", self.send_now)
+        self.now_btn.pack(side="right", padx=p(10))
+        self._button(footer, "back", self._close_dialog, "Quiet.TButton").pack(side="right")
+        self.dialog_time = self._label(footer, font=self.bold)
+        self.dialog_time.pack(side="left")
+        message = " ".join(self.message.get("1.0", "end-1c").strip().splitlines())
+        self._label(panel, text=f"{self.t('prompt')}   ·   {message}", font=self.bold).pack(
+            side="bottom", fill="x", pady=(p(9), 0))
+        summary = tk.Frame(panel, bg=BG)
+        summary.pack(side="bottom", fill="x", pady=(p(8), 0))
+        if self.mode.get() == "reset":
+            self._button(summary, "detect", self.on_selection_change, "Soft.TButton").pack(
+                side="right", padx=p(8))
+        self.detect_label = self._label(summary, fg=MUTED, font=self.small)
+        self.detect_label.pack(side="left", padx=p(10), pady=p(10))
+        self.id_label = self._label(panel, font=self.small, fg=MUTED)
+        self.id_label.pack(side="bottom", fill="x", pady=(p(6), 0))
+        listing = tk.Frame(panel, bg=CARD)
+        listing.pack(fill="both", expand=True)
+        self.tree = self._table(listing, (("session", 340), ("folder", 184), ("updated", 159)))
+        self.tree.bind("<<TreeviewSelect>>", self._row_changed)
+        self.empty_sessions = self._label(listing, anchor="center", fg=MUTED)
+        self.selected_id = None
+        self.filtered_threads = []
+        self.refresh_data()
+        search.focus_set()
 
-        cols = ("updated", "title", "id", "cwd")
-        self.tree = ttk.Treeview(th_frame, columns=cols, show="headings", height=7, selectmode="browse")
-        self.tree.heading("updated", text="最后更新")
-        self.tree.heading("title", text="会话标题")
-        self.tree.heading("id", text="会话 ID")
-        self.tree.heading("cwd", text="工作目录")
-        self.tree.column("updated", width=140, anchor="w")
-        self.tree.column("title", width=290, anchor="w")
-        self.tree.column("id", width=220, anchor="w")
-        self.tree.column("cwd", width=200, anchor="w")
-
-        vsb = ttk.Scrollbar(th_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=6)
-        vsb.pack(side="right", fill="y", padx=(0, 8), pady=6)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_selection_change())
-
-        # 3. 时间、文本与重试配置
-        cfg_frame = ttk.LabelFrame(self.root, text="3. 刷新时间、文本与重试策略")
-        cfg_frame.pack(fill="x", **pad)
-
-        row1 = ttk.Frame(cfg_frame)
-        row1.pack(fill="x", padx=8, pady=4)
-        ttk.Label(row1, text="目标时间:").pack(side="left")
-        self.time_var = tk.StringVar()
-        ttk.Entry(row1, textvariable=self.time_var, width=20).pack(side="left", padx=6)
-        ttk.Button(row1, text="重新检测", command=self.on_selection_change).pack(side="left", padx=2)
-        ttk.Button(row1, text="设为+1分钟", command=lambda: self._set_relative_time(60)).pack(side="left", padx=2)
-        ttk.Button(row1, text="设为+5小时", command=lambda: self._set_relative_time(5 * 3600)).pack(side="left", padx=2)
-        self.detect_info_var = tk.StringVar(value="尚未检测")
-        self.detect_label = ttk.Label(row1, textvariable=self.detect_info_var, foreground="#555")
-        self.detect_label.pack(side="left", padx=8)
-
-        row2 = ttk.Frame(cfg_frame)
-        row2.pack(fill="x", padx=8, pady=(2, 6))
-        ttk.Label(row2, text="发送文本:").pack(side="left")
-        self.text_var = tk.StringVar(value=str(self.cfg.get("text", "继续")))
-        ttk.Entry(row2, textvariable=self.text_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Label(row2, text="缓冲(s):").pack(side="left")
-        self.buffer_var = tk.IntVar(value=int(self.cfg.get("buffer_seconds", 30)))
-        ttk.Spinbox(row2, from_=0, to=600, textvariable=self.buffer_var, width=5).pack(side="left", padx=4)
-        ttk.Label(row2, text="重试:").pack(side="left")
-        self.retry_var = tk.IntVar(value=int(self.cfg.get("max_retries", 1)))
-        ttk.Spinbox(row2, from_=0, to=5, textvariable=self.retry_var, width=3).pack(side="left", padx=4)
-        ttk.Label(row2, text="间隔(s):").pack(side="left")
-        self.retry_delay_var = tk.IntVar(value=int(self.cfg.get("retry_delay_seconds", 20)))
-        ttk.Spinbox(row2, from_=5, to=300, textvariable=self.retry_delay_var, width=4).pack(side="left", padx=4)
-
-        # 操作按钮栏
-        btn_frame = ttk.Frame(self.root)
-        btn_frame.pack(fill="x", padx=10, pady=4)
-
-        ttk.Button(btn_frame, text="加入等待队列", command=self.add_task_to_queue).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_frame, text="立即发送（测试）", command=self.send_now).pack(side="left", padx=4)
-        ttk.Button(btn_frame, text="取消选中任务", command=self.cancel_selected_task).pack(side="left", padx=4)
-        ttk.Button(btn_frame, text="清理已完成", command=self.clear_finished_tasks).pack(side="left", padx=4)
-
-        self.install_btn = ttk.Button(btn_frame, text="一键安装 Codex CLI", command=self.install_codex_cli)
-        self.install_btn.pack(side="left", padx=6)
-
-        self.status_var = tk.StringVar(value="状态: 待机")
-        ttk.Label(btn_frame, textvariable=self.status_var, font=("sans-serif", 9, "bold")).pack(side="right", padx=6)
-
-        # 4. 多任务队列
-        q_frame = ttk.LabelFrame(self.root, text="4. 任务队列")
-        q_frame.pack(fill="x", **pad)
-
-        q_cols = ("tid", "account", "session", "target", "countdown", "lock", "status")
-        self.q_tree = ttk.Treeview(q_frame, columns=q_cols, show="headings", height=5, selectmode="browse")
-        self.q_tree.heading("tid", text="#")
-        self.q_tree.heading("account", text="账号")
-        self.q_tree.heading("session", text="会话 ID")
-        self.q_tree.heading("target", text="目标时间")
-        self.q_tree.heading("countdown", text="倒计时")
-        self.q_tree.heading("lock", text="占用")
-        self.q_tree.heading("status", text="状态")
-        self.q_tree.column("tid", width=40, anchor="center")
-        self.q_tree.column("account", width=180, anchor="w")
-        self.q_tree.column("session", width=210, anchor="w")
-        self.q_tree.column("target", width=135, anchor="w")
-        self.q_tree.column("countdown", width=85, anchor="center")
-        self.q_tree.column("lock", width=70, anchor="center")
-        self.q_tree.column("status", width=90, anchor="center")
-        self.q_tree.pack(fill="x", padx=8, pady=6)
-
-        # 5. 运行日志
-        log_frame = ttk.LabelFrame(self.root, text="运行日志")
-        log_frame.pack(fill="both", expand=False, **pad)
-        self.log_box = scrolledtext.ScrolledText(log_frame, height=8, state="disabled")
-        self.log_box.pack(fill="both", expand=True, padx=8, pady=6)
-
-    def _on_close(self):
-        self.cfg.update(
-            {
-                "text": self.text_var.get(),
-                "buffer_seconds": int(self.buffer_var.get()),
-                "only_selected_session": bool(self.only_selected_var.get()),
-                "max_retries": int(self.retry_var.get()),
-                "retry_delay_seconds": int(self.retry_delay_var.get()),
-                "geometry": self.root.geometry(),
-            }
-        )
-        save_config(self.cfg)
-        for t in self.tasks.values():
-            t.stop_event.set()
-        self.root.destroy()
-
-    def log(self, msg: str):
-        ts = datetime.datetime.now(tz=TZ_LOCAL).strftime("%H:%M:%S")
-        line = f"[{ts}] {msg}\n"
-
-        def _append():
-            self.log_box.configure(state="normal")
-            self.log_box.insert("end", line)
-            self.log_box.see("end")
-            self.log_box.configure(state="disabled")
-
-        self.root.after(0, _append)
+    def _close_dialog(self):
+        if self.dialog:
+            self.data_version += 1
+            self.scan_version += 1
+            self.scan_pending = None
+            self.checking = False
+            self.reset_info = self.selected_id = None
+            self.dialog.destroy()
+            self.dialog = None
 
     def refresh_data(self):
-        self.accounts = load_accounts()
-        acc_labels = []
-        default_idx = 0
-        for i, a in enumerate(self.accounts):
-            live = " [当前登录]" if a["is_live"] else ""
-            src = "auth.json" if a.get("source") == "auth.json" else "cc-switch"
-            acc_labels.append(f"{a['email']} (plan={a['plan_type']}, {src}){live}")
-            if a["is_live"]:
-                default_idx = i
-        self.acc_combo["values"] = acc_labels
-        if acc_labels:
-            self.acc_combo.current(default_idx)
+        self.data_version += 1
+        version = self.data_version
+        self.refresh.configure(state="disabled")
+        self.empty_sessions.configure(text=self.t("loading"))
+        self.empty_sessions.place(relx=.5, rely=.5, anchor="center")
+        self._preview()
 
-        self.all_threads = load_recent_threads(limit=150)
-        self._apply_thread_filter()
-
-        codex_bin = find_codex_executable()
-        codex_status = f"codex={codex_bin}" if codex_bin else "⚠️ 未检测到 codex CLI"
-        self.log(f"已加载 {len(self.accounts)} 个账号，{len(self.all_threads)} 个会话 | {codex_status}")
-        if codex_bin:
-            self.install_btn.pack_forget()
-        else:
-            self.install_btn.pack(side="left", padx=6)
-        self.on_selection_change()
+        def loaded(result):
+            if not self.dialog or version != self.data_version:
+                return
+            self.refresh.configure(state="normal")
+            if isinstance(result, Exception):
+                self.log("error", str(result))
+                result = ([], [])
+            self.accounts, self.all_threads = result
+            labels = []
+            selected = 0
+            for i, account in enumerate(self.accounts):
+                live = "  ·  " + self.t("live") if account["is_live"] else ""
+                labels.append(f"{account['email']}  ·  {account['plan_type']}  ·  {account['source']}{live}")
+                if account["is_live"]:
+                    selected = i
+            self.acc_combo["values"] = labels
+            if labels:
+                self.acc_combo.current(next((i for i, a in enumerate(self.accounts)
+                                             if a["key"] == self.last_account), selected))
+            else:
+                self.acc_combo.set(self.t("no_account"))
+            self.log("loaded", len(self.accounts), len(self.all_threads))
+            self._apply_thread_filter()
+        self._background(lambda: (load_accounts(), load_recent_threads()), loaded)
 
     def _apply_thread_filter(self):
-        kw = self.search_var.get().strip().lower()
-        if kw:
-            self.filtered_threads = [
-                t for t in self.all_threads
-                if kw in t["title"].lower() or kw in t["id"].lower() or kw in t["cwd"].lower()
-            ]
-        else:
-            self.filtered_threads = list(self.all_threads)
-
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        for i, t in enumerate(self.filtered_threads):
-            upd = fmt_ts(t["updated_at"]) if t["updated_at"] else "未知"
-            self.tree.insert("", "end", iid=str(i), values=(upd, t["title"], t["id"], t["cwd"]))
+        keyword = self.search_var.get().strip().casefold()
+        self.filtered_threads = [t for t in self.all_threads if not keyword or any(
+            keyword in t[k].casefold() for k in ("id", "title", "cwd"))]
+        old = self.tree.get_children()
+        if old:
+            self.tree.delete(*old)
+        selected = "0"
+        for i, thread in enumerate(self.filtered_threads):
+            if thread["id"] == self.last_thread:
+                selected = str(i)
+            updated = fmt_ts(thread["updated_at"]) if thread["updated_at"] else "—"
+            self.tree.insert("", "end", iid=str(i), values=(
+                thread["title"] or thread["id"], os.path.basename(thread["cwd"]) or thread["cwd"], updated))
         if self.filtered_threads:
-            self.tree.selection_set("0")
-            self.tree.focus("0")
-
-    def _set_relative_time(self, seconds: int):
-        self.time_var.set(fmt_ts(time.time() + seconds))
-        self.detect_label.configure(foreground="#555")
-        self.detect_info_var.set(f"已手动设为当前时间 +{seconds}s")
-
-    def _check_codex_on_startup(self):
-        if not find_codex_executable():
-            self.status_var.set("状态: 未安装 codex CLI")
-            ok = messagebox.askyesno(
-                "未检测到 Codex CLI",
-                "当前系统未检测到 codex 命令（不在 PATH 中）。\n\n"
-                "你仍可浏览账号、会话与检测刷新时间，但到点自动发送功能需要安装 Codex CLI。\n\n"
-                "是否现在尝试一键安装（无 npm 时会自动安装 Node.js/npm，必要时请求管理员权限）？",
-            )
-            if ok:
-                self.install_codex_cli()
-
-    def install_codex_cli(self):
-        npm_bin = shutil.which("npm")
-        if not npm_bin:
-            node_cmd = detect_node_install_command()
-            if not node_cmd:
-                messagebox.showerror(
-                    "未检测到 npm",
-                    "未在 PATH 中找到 npm，且未能识别可用的自动包管理器。\n"
-                    "请先安装 Node.js（https://nodejs.org/），安装完成后重启本程序再试。",
-                )
-                return
-            cmd, need_admin = node_cmd
-            ok = messagebox.askyesno(
-                "未检测到 npm",
-                f"未找到 npm（需要 Node.js 才能安装 Codex CLI）。\n\n"
-                f"是否现在自动安装 Node.js/npm？\n将执行: {' '.join(cmd)}"
-                + ("\n（需要管理员权限，稍后会弹出系统授权框）" if need_admin else ""),
-            )
-            if not ok:
-                return
-            self.install_btn.configure(state="disabled")
-            self.status_var.set("状态: 正在安装 Node.js/npm...")
-            self.log(f"开始安装 Node.js/npm: {' '.join(cmd)}")
-
-            def _install_node_then_codex():
-                if need_admin:
-                    rc, out, err = run_command_elevated(cmd)
-                else:
-                    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-                    rc, out, err = r.returncode, r.stdout or "", r.stderr or ""
-                if out.strip():
-                    self.log(out.strip()[:400])
-                if rc != 0:
-                    self.log(f"Node.js/npm 安装失败 (退出码 {rc}): {err.strip()[:400]}")
-                    self.root.after(0, lambda: self.status_var.set("状态: 安装失败"))
-                    self.root.after(0, lambda: self.install_btn.configure(state="normal"))
-                    self.root.after(0, lambda: messagebox.showerror("安装失败", f"Node.js/npm 安装失败 (退出码 {rc})\n{err.strip()[:400]}"))
-                    return
-                self.log("Node.js/npm 安装完成，继续安装 Codex CLI...")
-                new_npm = shutil.which("npm")
-                if not new_npm:
-                    self.log("已安装 Node.js，但当前 PATH 尚未刷新，请重启本程序后继续安装 Codex CLI。")
-                    self.root.after(0, lambda: self.status_var.set("状态: 需重启程序"))
-                    self.root.after(0, lambda: self.install_btn.configure(state="normal"))
-                    return
-                self.root.after(0, lambda: self._run_npm_install_codex(new_npm))
-
-            threading.Thread(target=_install_node_then_codex, daemon=True).start()
-            return
-        self._run_npm_install_codex(npm_bin)
-
-    def _run_npm_install_codex(self, npm_bin: str):
-        self.install_btn.configure(state="disabled")
-        self.status_var.set("状态: 正在安装 codex...")
-        self.log(f"开始执行: {npm_bin} install -g @openai/codex")
-
-        def _do_install():
-            try:
-                result = subprocess.run(
-                    [npm_bin, "install", "-g", "@openai/codex"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                out = (result.stdout or "").strip()
-                err = (result.stderr or "").strip()
-                if out:
-                    self.log(out[:400])
-
-                if result.returncode != 0 and any(k in err.lower() for k in ("eacces", "eperm", "permission denied")):
-                    self.log("检测到权限不足，尝试请求管理员权限重新安装...")
-                    rc, out2, err2 = run_command_elevated([npm_bin, "install", "-g", "@openai/codex"])
-                    if out2.strip():
-                        self.log(out2.strip()[:400])
-                    result_rc = rc
-                    err = err2.strip()
-                else:
-                    result_rc = result.returncode
-
-                if result_rc == 0:
-                    codex_bin = find_codex_executable()
-                    if codex_bin:
-                        self.log(f"安装成功: codex={codex_bin}")
-                        send_desktop_notification("Codex 自动续聊", "Codex CLI 安装成功！")
-                        self.root.after(0, lambda: self.status_var.set("状态: 待机"))
-                        self.root.after(0, self.install_btn.pack_forget)
-                        self.root.after(0, lambda: messagebox.showinfo("安装成功", f"Codex CLI 已安装:\n{codex_bin}"))
-                    else:
-                        self.log("npm 安装已完成，但当前 PATH 尚未刷新，请重启程序或检查全局 npm 目录。")
-                        self.root.after(0, lambda: self.status_var.set("状态: 需重启程序"))
-                        self.root.after(0, lambda: self.install_btn.configure(state="normal"))
-                else:
-                    self.log(f"安装失败 (退出码 {result_rc}): {err[:400]}")
-                    self.root.after(0, lambda: self.status_var.set("状态: 安装失败"))
-                    self.root.after(0, lambda: self.install_btn.configure(state="normal"))
-                    self.root.after(0, lambda: messagebox.showerror("安装失败", f"退出码: {result_rc}\n{err[:400]}"))
-            except Exception as e:
-                self.log(f"安装异常: {e}")
-                self.root.after(0, lambda: self.status_var.set("状态: 安装异常"))
-                self.root.after(0, lambda: self.install_btn.configure(state="normal"))
-
-        threading.Thread(target=_do_install, daemon=True).start()
-
-    def _get_selected_account(self):
-        idx = self.acc_combo.current()
-        if 0 <= idx < len(self.accounts):
-            return self.accounts[idx]
-        return None
-
-    def _get_selected_thread(self):
-        sel = self.tree.selection()
-        if not sel:
-            return None
-        idx = int(sel[0])
-        if 0 <= idx < len(self.filtered_threads):
-            return self.filtered_threads[idx]
-        return None
-
-    def on_selection_change(self):
-        acc = self._get_selected_account()
-        th = self._get_selected_thread()
-        if not th:
-            return
-        plan_type = acc["plan_type"] if acc else None
-        info = detect_next_reset(th["rollout_path"], plan_type, self.only_selected_var.get())
-        locked = is_thread_locked(th["id"])
-        lock_hint = "⚠️ 线程被占用" if locked else "线程空闲"
-        if info:
-            buf = int(self.buffer_var.get()) if self.buffer_var.get() >= 0 else 30
-            target_ts = info["resets_at"] + buf
-            self.time_var.set(fmt_ts(target_ts))
-            if target_ts < time.time():
-                self.detect_label.configure(foreground="#c0392b")
-                self.detect_info_var.set(f"⚠️ 刷新时间已过 | {lock_hint}")
-            else:
-                self.detect_label.configure(foreground="#2c3e50")
-                self.detect_info_var.set(f"已用 {info['used_percent']:.0f}% | {info['plan_type']} (+{buf}s) | {lock_hint}")
+            self.empty_sessions.place_forget()
+            self.tree.selection_set(selected)
+            self.tree.focus(selected)
+            self.tree.see(selected)
         else:
-            self.time_var.set(fmt_ts(time.time() + 60))
-            self.detect_label.configure(foreground="#555")
-            self.detect_info_var.set(f"未检测到 rate_limits | {lock_hint}")
+            self.empty_sessions.configure(text=self.t("no_matches") if keyword else self.t("empty_hint"))
+            self.empty_sessions.place(relx=.5, rely=.5, anchor="center")
+        self.on_selection_change()
 
-    def _periodic_status_tick(self):
-        """每 3 秒刷新一次队列倒计时和线程占用状态。"""
-        now = time.time()
-        for tid, task in list(self.tasks.items()):
-            if not self.q_tree.exists(tid):
-                continue
-            lock_str = "占用中" if is_thread_locked(task.thread["id"]) else "空闲"
-            if task.status == "等待中":
-                rem = max(0, int(task.target_ts - now))
-                hrs, r = divmod(rem, 3600)
-                mins, secs = divmod(r, 60)
-                cd = f"{hrs:02d}:{mins:02d}:{secs:02d}"
-            else:
-                cd = "--"
-            self.q_tree.set(tid, "countdown", cd)
-            self.q_tree.set(tid, "lock", lock_str)
-            self.q_tree.set(tid, "status", task.status)
-        self.root.after(1000, self._periodic_status_tick)
+    def _selected_thread(self):
+        selection = self.tree.selection()
+        return self.filtered_threads[int(selection[0])] if selection else None
 
-    def _validate_and_get_params(self, ignore_time: bool = False):
-        acc = self._get_selected_account()
-        th = self._get_selected_thread()
-        if not th:
-            messagebox.showwarning("提示", "请先选择会话。")
-            return None
-        if not find_codex_executable():
-            messagebox.showerror("缺少 Codex CLI", "未在 PATH 中找到 codex 命令，请先点击“一键安装 Codex CLI”。")
-            return None
-        text = self.text_var.get().strip()
-        if not text:
-            messagebox.showwarning("提示", "请输入要发送的文本。")
-            return None
-        if ignore_time:
-            target_ts = int(time.time())
-        else:
-            try:
-                dt = datetime.datetime.strptime(self.time_var.get().strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_LOCAL)
-                target_ts = int(dt.timestamp())
-            except ValueError:
-                messagebox.showerror("格式错误", "目标时间格式应为: YYYY-MM-DD HH:MM:SS")
-                return None
-        if acc and not acc["is_live"]:
-            if not messagebox.askyesno(
-                "账号提醒",
-                f"你选择的账号 ({acc['email']}) 不是当前 ~/.codex/auth.json 登录的账号。\n请确保发送前已切换到该账号，是否继续？",
-            ):
-                return None
-        if is_thread_locked(th["id"]):
-            if not messagebox.askyesno(
-                "线程被占用提醒",
-                f"检测到会话 {th['id']} 当前正被其他进程占用（桌面端可能正打开着该会话）。\n如未关闭，发送时会报 thread-store conflict。\n是否仍要继续？",
-            ):
-                return None
-        return acc, th, text, target_ts
+    def _selected_account(self):
+        index = self.acc_combo.current()
+        return self.accounts[index] if 0 <= index < len(self.accounts) else None
+
+    def _row_changed(self, event):
+        if self.dialog and event.widget == self.tree:
+            thread = self._selected_thread()
+            if thread and thread["id"] != self.selected_id:
+                self.on_selection_change()
+
+    def on_selection_change(self, event=None):
+        self.scan_version += 1
+        self.scan_pending = self.reset_info = None
+        self.checking = False
+        account, thread = self._selected_account(), self._selected_thread()
+        self.last_account = account["key"] if account else None
+        if not thread:
+            self.selected_id = None
+            self.id_label.configure(text="")
+            self.detect_label.configure(text="—")
+            self._preview()
+            return
+        self.selected_id = self.last_thread = thread["id"]
+        self.id_label.configure(text=f"{thread['id']}   ·   {thread['cwd']}")
+        self.checking = self.mode.get() == "reset"
+        self._update_detection_label(thread)
+        self._preview()
+        if self.checking:
+            version = self.scan_version
+            request = (version, thread, account["plan_type"] if account else None, self.only_selected_var.get())
+            self.root.after(110, lambda: self._start_scan(request))
+
+    def _start_scan(self, request):
+        version, thread, plan, only = request
+        if version != self.scan_version:
+            return
+        if self.scanning:
+            self.scan_pending = request
+            return
+        self.scanning = True
+
+        def done(info):
+            self.scanning = False
+            if version == self.scan_version and self.dialog:
+                self.checking = False
+                if isinstance(info, Exception):
+                    self.log("error", str(info))
+                else:
+                    self.reset_info = info
+                self._update_detection_label(thread)
+                self._preview()
+            if self.scan_pending:
+                pending, self.scan_pending = self.scan_pending, None
+                self._start_scan(pending)
+
+        self._background(lambda: detect_next_reset(thread["rollout_path"], plan, only,
+                                                   lambda: version != self.scan_version), done)
+
+    def _update_detection_label(self, thread):
+        busy = is_thread_locked(thread["id"])
+        parts = [self.t("busy" if busy else "free")]
+        if self.reset_info:
+            info = self.reset_info
+            parts += [self.t("reset_at", fmt_ts(info["resets_at"])),
+                      self.t("usage", info["used_percent"], info["plan_type"] or "—")]
+        self.detect_label.configure(text="   ·   ".join(parts), fg=RED if busy else GREEN)
 
     def add_task_to_queue(self):
-        params = self._validate_and_get_params(ignore_time=False)
-        if not params:
-            return
-        acc, th, text, target_ts = params
-        acct_label = acc["email"] if acc else "unknown"
-        self.task_counter += 1
-        tid = str(self.task_counter)
-        task = ScheduledTask(
-            tid, acct_label, th, text, target_ts, int(self.retry_var.get()), int(self.retry_delay_var.get())
-        )
-        self.tasks[tid] = task
-        self.q_tree.insert(
-            "", "end", iid=tid,
-            values=(tid, acct_label, th["id"], fmt_ts(target_ts), "--", "--", "等待中"),
-        )
-        self.log(f"已加入队列 #{tid}: {acct_label} | {th['id']} | 计划 {fmt_ts(target_ts)} | 文本={text!r}")
-        self.status_var.set(f"状态: 队列中 {sum(1 for t in self.tasks.values() if t.status == '等待中')} 个任务")
-        threading.Thread(target=self._run_task_worker, args=(task,), daemon=True).start()
+        self._enqueue(False)
 
     def send_now(self):
-        params = self._validate_and_get_params(ignore_time=True)
-        if not params:
+        self._enqueue(True)
+
+    def _enqueue(self, immediate):
+        thread = self._selected_thread()
+        account = self._selected_account()
+        if not thread:
             return
-        acc, th, text, target_ts = params
-        acct_label = acc["email"] if acc else "unknown"
+        if not find_codex_executable():
+            self._cli_checked(None)
+            messagebox.showerror(self.t("missing"), self.t("cli_help"), parent=self.dialog)
+            return
+        if account and not account["is_live"] and not messagebox.askyesno(
+                self.t("account_title"), self.t("account_warn", account["email"]), parent=self.dialog):
+            return
+        if is_thread_locked(thread["id"]) and not messagebox.askyesno(
+                self.t("lock_title"), self.t("lock_warn", thread["id"]), parent=self.dialog):
+            return
+        # Compute the deadline after confirmation, so a countdown never starts early.
+        stamp, error = (int(time.time()), None) if immediate else self._time()
+        if error:
+            self._preview()
+            return
+        text = self.message.get("1.0", "end-1c").strip()
+        email = account["email"] if account else "—"
         self.task_counter += 1
         tid = str(self.task_counter)
-        task = ScheduledTask(tid, acct_label, th, text, target_ts, int(self.retry_var.get()), int(self.retry_delay_var.get()))
+        task = ScheduledTask(tid, email, thread, text, stamp,
+                             self.cfg["max_retries"], self.cfg["retry_delay_seconds"])
         self.tasks[tid] = task
-        self.q_tree.insert("", "end", iid=tid, values=(tid, acct_label, th["id"], "立即", "00:00:00", "--", "发送中"))
-        self.log(f"立即发送任务 #{tid}: {th['id']} | 文本={text!r}")
+        self.log("queued", tid, fmt_ts(stamp), email, thread["id"], text)
+        self._close_dialog()
+        self._render_queue()
+        self.q_tree.selection_set(tid)
+        self.q_tree.see(tid)
         threading.Thread(target=self._run_task_worker, args=(task,), daemon=True).start()
 
+    def _selected_task(self):
+        selected = self.q_tree.selection()
+        return self.tasks.get(selected[0]) if selected else None
+
     def cancel_selected_task(self):
-        sel = self.q_tree.selection()
-        if not sel:
-            return
-        tid = sel[0]
-        task = self.tasks.get(tid)
-        if task and task.status in ("等待中", "重试等待"):
+        task = self._selected_task()
+        if task and task.status in ("waiting", "retrying"):
             task.stop_event.set()
-            task.status = "已取消"
-            self.log(f"已取消任务 #{tid}")
+            task.status = "cancelled"
+            self.log("cancelled_log", task.task_id)
+            self._render_queue()
 
     def clear_finished_tasks(self):
         for tid, task in list(self.tasks.items()):
-            if task.status in ("已完成", "失败", "已取消"):
-                if self.q_tree.exists(tid):
-                    self.q_tree.delete(tid)
+            if task.status in FINAL:
+                self.q_tree.delete(tid)
                 del self.tasks[tid]
+        self._render_queue()
 
-    def _run_task_worker(self, task: ScheduledTask):
-        while not task.stop_event.is_set():
-            rem = task.target_ts - time.time()
-            if rem <= 0:
-                break
-            task.stop_event.wait(timeout=min(1.0, max(0.1, rem)))
+    def _queue_buttons(self):
+        task = self._selected_task()
+        can_cancel = task and task.status in ("waiting", "retrying")
+        self.cancel_btn.configure(state="normal" if can_cancel else "disabled")
+        self.clear_btn.configure(state="normal" if any(t.status in FINAL for t in self.tasks.values())
+                                 else "disabled")
 
-        if task.stop_event.is_set():
+    def _fit_text(self, text, width):
+        limit = width - self.p(12)
+        if self.table_font.measure(text) <= limit:
+            return text
+        left, right = 0, len(text)
+        while left < right:
+            mid = (left + right + 1) // 2
+            if self.table_font.measure(text[:mid] + "…") <= limit:
+                left = mid
+            else:
+                right = mid - 1
+        return text[:left] + "…"
+
+    def _render_queue(self):
+        now = time.time()
+        upcoming = []
+        if not self.tasks:
+            self.queue_listing.pack_forget()
+            self.cancel_btn.pack_forget()
+            self.clear_btn.pack_forget()
+            self.empty.place(relx=.5, rely=.46, anchor="center")
+        else:
+            self.empty.place_forget()
+            if not self.queue_listing.winfo_manager():
+                self.queue_listing.pack(fill="both", expand=True)
+                self.clear_btn.pack(side="right", padx=self.p(4))
+                self.cancel_btn.pack(side="right")
+        for tid, task in self.tasks.items():
+            thread = task.thread
+            status = task.status
+            remaining = "—"
+            if status in ("waiting", "retrying"):
+                upcoming.append(task.target_ts)
+                remaining = duration(task.target_ts - now)
+            lock = "—" if status in FINAL else self.t("busy" if is_thread_locked(thread["id"]) else "free")
+            title = self._shorten(thread["title"] or thread["id"], self.q_tree.column("session", "width"))
+            summary = self._shorten(" ".join(task.text[:160].splitlines()), self.q_tree.column("prompt", "width"))
+            values = (fmt_ts(task.target_ts)[5:], remaining, title, summary, self.t(status), lock)
+            if not self.q_tree.exists(tid):
+                self.q_tree.insert("", "end", iid=tid)
+            self.q_tree.item(tid, values=values, tags=(status,))
+        self.next_label.configure(text=self.t("next", duration(min(upcoming)-now)) if upcoming else "")
+        self._queue_buttons()
+
+    def _tick(self):
+        if self.tasks:
+            self._render_queue()
+        if self.dialog or self.mode.get() != "reset":
+            self._preview()
+        if self.dialog and self._selected_thread():
+            self._update_detection_label(self._selected_thread())
+        self.tick_id = self.root.after(1000, self._tick)
+
+    def _details(self, event):
+        task = self._selected_task()
+        if not task:
             return
+        th = task.thread
+        title = self.t("details", task.task_id)
+        lines = [("status", self.t(task.status)), ("target", fmt_ts(task.target_ts)),
+                 ("account", task.account_email), ("session", th["title"]),
+                 ("id", th["id"]), ("folder", th["cwd"]), ("prompt", task.text)]
+        win = self._window(title, 560, 356)
+        box = tk.Text(win, wrap="word", font=self.body, fg=INK, relief="flat",
+                      padx=self.p(20), pady=self.p(20), bg=CARD)
+        box.pack(fill="both", expand=True)
+        box.insert("end", "\n\n".join(f"{self.t(k)}    {v}" for k, v in lines))
+        box.configure(state="disabled")
 
-        attempts = 0
-        while attempts <= task.max_retries and not task.stop_event.is_set():
-            attempts += 1
-            task.status = "发送中"
-            codex_bin = find_codex_executable()
-            if not codex_bin:
-                task.status = "失败"
-                self.log(f"[#{task.task_id}] 失败: 未在 PATH 中找到 codex CLI")
-                send_desktop_notification("Codex 自动续聊失败", f"任务 #{task.task_id}: 未找到 codex CLI")
+    def log(self, key, *args):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.events.put((self._append_log, ((ts, key, args),)))
+
+    def _append_log(self, record):
+        full = len(self.history) == self.history.maxlen
+        self.history.append(record)
+        if self.log_window:
+            self._render_log(None if full else record)
+
+    def _open_log(self):
+        if self.log_window:
+            self.log_window.lift()
+            return
+        win = self.log_window = self._window(self.t("log"), 720, 420, modal=False)
+
+        def close():
+            self.log_window = None
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda _: close())
+        self.log_box = tk.Text(win, wrap="word", font=self.small, fg=INK, bg=CARD, bd=0,
+                               padx=self.p(16), pady=self.p(16), spacing1=self.p(5))
+        scroll = ttk.Scrollbar(win, command=self.log_box.yview)
+        self.log_box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.log_box.pack(fill="both", expand=True)
+        self._render_log()
+
+    def _render_log(self, record=None):
+        self.log_box.configure(state="normal")
+        if record is None:
+            self.log_box.delete("1.0", "end")
+        for ts, key, args in ([record] if record else self.history):
+            self.log_box.insert("end", f"[{ts}]  {self.t(key, *args)}\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def _cli_checked(self, path):
+        self.cli_state = "ready" if path and not isinstance(path, Exception) else "missing"
+        self._render_cli()
+        if self.cli_state == "ready":
+            self.log("raw", f"codex={path}")
+        else:
+            self.log("missing")
+
+    def _render_cli(self):
+        self.install_btn.pack_forget()
+        self.cli_label.pack_forget()
+        if self.installing:
+            self.cli_label.configure(text=self.t("installing", self.installing), fg=MUTED)
+        elif self.cli_state in ("missing", "install_error", "restart"):
+            self.install_btn.pack(side="right")
+            return
+        else:
+            self.cli_label.configure(text="●  " + self.t(self.cli_state),
+                                     fg=GREEN if self.cli_state == "ready" else MUTED)
+        self.cli_label.pack(side="right")
+
+    def install_codex_cli(self):
+        npm = shutil.which("npm")
+        if npm:
+            self._install("Codex CLI", [npm, "install", "-g", "@openai/codex"], False)
+            return
+        command = detect_node_install_command()
+        if not command:
+            messagebox.showerror(self.t("need_npm"), self.t("npm_help"), parent=self.root)
+            return
+        cmd, admin = command
+        prompt = self.t("node_confirm", " ".join(cmd))
+        if admin:
+            prompt += "\n" + self.t("admin")
+        if messagebox.askyesno(self.t("need_npm"), prompt, parent=self.root):
+            self._install("Node.js", cmd, admin)
+
+    def _install(self, name, cmd, admin):
+        self.installing = name
+        self._render_cli()
+        self.log("start_cmd", " ".join(cmd))
+
+        def run():
+            if admin:
+                return run_command_elevated(cmd, self.lang)
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if name == "Codex CLI" and result.returncode and any(
+                    s in result.stderr.lower() for s in ("eacces", "eperm", "permission denied")):
+                self.log("admin")
+                return run_command_elevated(cmd, self.lang)
+            return result.returncode, result.stdout, result.stderr
+
+        def done(result):
+            self.installing = None
+            if isinstance(result, Exception):
+                result = (-1, "", str(result))
+            rc, out, err = result
+            if out.strip():
+                self.log("raw", out.strip()[:400])
+            if rc:
+                self.cli_state = "install_error"
+                self.log("exit", rc, err[:400])
+                messagebox.showerror(self.t("install_error"), self.t("exit", rc, err[:400]), parent=self.root)
+            elif name == "Node.js" and shutil.which("npm"):
+                self.install_codex_cli()
                 return
+            elif name == "Codex CLI" and find_codex_executable():
+                self.cli_state = "ready"
+                self.log("installed")
+                send_desktop_notification(self.t("app"), self.t("installed"))
+                messagebox.showinfo(self.t("installed"), find_codex_executable(), parent=self.root)
+            else:
+                self.cli_state = "restart"
+                binary = "npm" if name == "Node.js" else "codex"
+                self.log("path_help", binary)
+                messagebox.showinfo(self.t("restart"), self.t("path_help", binary), parent=self.root)
+            self._render_cli()
+        self._background(run, done)
 
-            if is_thread_locked(task.thread["id"]):
-                self.log(f"[#{task.task_id}] ⚠️ 警告: 会话 {task.thread['id']} 仍处于占用状态。")
+    def _run_task_worker(self, task):
+        tid = task.task_id
+        thread = task.thread
+        short_id = thread["id"][:8]
 
-            self.log(f"[#{task.task_id}] 第 {attempts} 次执行: codex exec resume {task.thread['id']} {task.text!r}")
+        def finish(status, key, *args):
+            task.status = status
+            self.log(key, *args)
+            send_desktop_notification(self.t("app") + " · " + self.t(status), self.t(key, *args))
+
+        for attempt in range(1, task.max_retries + 2):
+            while not task.stop_event.is_set():
+                remaining = task.target_ts - time.time()
+                if remaining <= 0:
+                    break
+                task.stop_event.wait(min(remaining, 1))
+            if task.stop_event.is_set():
+                return
+            task.status = "sending"
+            codex = find_codex_executable()
+            if not codex:
+                finish("failed", "cli_lost", tid)
+                return
+            if is_thread_locked(thread["id"]):
+                self.log("still_busy", tid, thread["id"])
+            self.log("attempt", tid, attempt, thread["id"], task.text)
             try:
-                run_cwd = task.thread["cwd"] if os.path.isdir(task.thread["cwd"]) else None
-                res = subprocess.run(
-                    [codex_bin, "exec", "resume", task.thread["id"], task.text],
-                    cwd=run_cwd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
+                result = subprocess.run(
+                    [codex, "exec", "resume", thread["id"], task.text],
+                    cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                 )
-                stdout_tail = "\n".join((res.stdout or "").strip().splitlines()[-4:])
-                stderr_text = (res.stderr or "").strip()
-                if stdout_tail:
-                    self.log(f"[#{task.task_id}] 输出回显:\n{stdout_tail[:400]}")
-                if res.returncode == 0:
-                    task.status = "已完成"
-                    state = load_run_state()
-                    state[task.state_key] = int(time.time())
-                    save_run_state(state)
-                    self.log(f"[#{task.task_id}] 发送成功！")
-                    send_desktop_notification("Codex 自动续聊成功", f"会话 {task.thread['id'][:8]} 已发送完成")
+            except OSError as exc:
+                self.log("error", str(exc))
+            else:
+                tail = "\n".join(result.stdout.strip().splitlines()[-4:])
+                if tail:
+                    self.log("output", tid, tail[:400])
+                if result.returncode == 0:
+                    finish("done", "sent", tid, short_id)
+                    # A history write failure must never resend a successful message.
+                    try:
+                        with STATE_LOCK:
+                            state = load_run_state()
+                            state[task.state_key] = int(time.time())
+                            save_run_state(state)
+                    except (OSError, TypeError) as exc:
+                        self.log("state_error", str(exc))
                     return
-
-                self.log(f"[#{task.task_id}] 退出码 {res.returncode}: {stderr_text[:300]}")
-                if "already has an active writer" in stderr_text or "thread-store conflict" in stderr_text:
-                    task.status = "失败"
-                    self.log(f"[#{task.task_id}] 原因: 线程被桌面端占用，请在桌面端关闭或切走该会话后重试。")
-                    send_desktop_notification("Codex 自动续聊失败", f"会话 {task.thread['id'][:8]} 正被桌面端占用")
+                error = result.stderr.strip()
+                self.log("exit", result.returncode, error[:300])
+                if "already has an active writer" in error or "thread-store conflict" in error:
+                    finish("failed", "conflict", short_id)
                     return
-            except Exception as e:
-                self.log(f"[#{task.task_id}] 执行异常: {e}")
-
-            if attempts <= task.max_retries and not task.stop_event.is_set():
-                task.status = "重试等待"
-                self.log(f"[#{task.task_id}] 将在 {task.retry_delay} 秒后重试...")
-                task.stop_event.wait(timeout=task.retry_delay)
-
+            if attempt <= task.max_retries:
+                task.target_ts = time.time() + task.retry_delay
+                task.status = "retrying"
+                self.log("retry", tid, task.retry_delay)
         if not task.stop_event.is_set():
-            task.status = "失败"
-            send_desktop_notification("Codex 自动续聊失败", f"任务 #{task.task_id} 已达最大重试次数")
+            finish("failed", "exhausted", tid, task.max_retries + 1)
+
+    def _on_close(self):
+        self.root.after_cancel(self.poll_id)
+        self.root.after_cancel(self.tick_id)
+        self.scan_version += 1
+        self.cfg.update(
+            language=self.preference,
+            text=None if self.default_prompt else self.message.get("1.0", "end-1c"),
+            only_selected_session=self.only_selected_var.get(),
+            geometry=self.root.geometry(),
+        )
+        try:
+            delay = int(self.buffer_var.get())
+            if 0 <= delay <= 600:
+                self.cfg["buffer_seconds"] = delay
+        except ValueError:
+            pass
+        save_config(self.cfg)
+        for task in self.tasks.values():
+            task.stop_event.set()
+        self.root.destroy()
 
 
 def main():

@@ -1,30 +1,47 @@
 # Codex Auto Resume GUI · Windows / macOS / Linux
 
-**Windows、macOS、Linux 三大桌面平台均提供独立可执行程序，无需另装 Python。**
+[English](README.en.md) · 简体中文
+
+**Windows、macOS、Linux 三大桌面平台均提供独立可执行程序，无需另装 Python。** 界面支持中文和英文，默认跟随系统语言，可在右上角随时切换。
 
 tibo发两次连续重置，中间只隔1天时间，烦恼额度用不完？用这个工具在你睡觉的时候给codex发“继续”
 
 **Codex Auto Resume GUI** 是一个跨平台桌面工具：自动读取你账号的额度重置时间（`resets_at`），**在额度重置的时候自动续给 Codex 会话发消息**
 
-| 系统 | 下载 v1.0.0 | 启动方式 |
+| 系统 | 下载最新版 | 启动方式 |
 | --- | --- | --- |
-| **Windows** | [Intel / AMD x64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/download/v1.0.0/codex-auto-resume-windows-x64.exe) · [ARM64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/download/v1.0.0/codex-auto-resume-windows-arm64.exe) | 双击 `.exe` |
-| **macOS** | [Apple 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/download/v1.0.0/codex-auto-resume-macos-arm64.zip) · [Intel 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/download/v1.0.0/codex-auto-resume-macos-x64.zip) | 解压 ZIP，打开 `codex-auto-resume.app` |
-| **Linux** | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/download/v1.0.0/codex-auto-resume) | 在下载目录运行 `chmod +x codex-auto-resume && ./codex-auto-resume` |
+| **Windows** | [Intel / AMD x64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.exe) · [ARM64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.exe) | 双击 `.exe` |
+| **macOS** | [Apple 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-arm64.zip) · [Intel 芯片](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-x64.zip) | 解压 ZIP，打开 `codex-auto-resume.app` |
+| **Linux** | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume) | 在下载目录运行 `chmod +x codex-auto-resume && ./codex-auto-resume` |
 
 自动续聊需要安装并登录 Codex CLI。请确保程序能在 `PATH` 中找到 `codex`。
 
 [查看最新版本和启动说明](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest)
 
 ---
-<img width="802" height="1030" alt="Screenshot_2026-12-27_02-43-44" src="https://github.com/user-attachments/assets/abaefde7-9c11-49e8-9367-3e6a7a8dde2c" />
+## 设置一条续聊任务
+
+![中文版任务队列示例](docs/main-zh.png)
+
+1. 选择**发送时间**。默认等额度重置后再发，也可以选倒计时，或直接选本地日期和时间。
+2. 填写**发送内容**。可以保留默认的“继续”，也可以输入多行消息。
+3. 点击**新建任务**，选择账号和会话。核对发送时间、会话占用情况和消息，再点**加入队列**。点击**立即发送**会跳过定时。
+4. 在队列中查看下一次发送倒计时，双击任务可看完整消息、账号和会话 ID。需要排查问题时点**运行日志**。
+
+**请保持程序运行、电脑唤醒。关闭程序会取消等待中的任务。** 账号选择用于匹配额度信息，实际发送使用 Codex CLI 当前登录的账号。
+
+| 发送方式 | 用法 |
+| --- | --- |
+| 额度重置后 | 选择会话后检测重置时间，默认额外等待 30 秒。如果时间已过或没有检测到，请重新检测，或改用其他方式。 |
+| 倒计时 | 从加入队列开始计时，可一键选 1 分钟或 5 小时，也可以调节时、分、秒。 |
+| 指定时间 | 选择今天、明天或其他日期，按电脑本地时间发送。日期也可手动输入 `YYYY-MM-DD`。 |
 
 ## 核心功能
 
 - **睡眠值守 · 自动续跑**：读取 `rate_limits` 中的 `resets_at` 时间戳，自动加上缓冲秒数（默认 30s），到点自动调用 `codex exec resume` 续发提示词。
 - **多任务队列与实时倒计时**：支持同时排期多个会话，1 秒级刷新倒计时、任务状态和会话锁状态；支持立即发送（测试）、取消选中任务、清理已完成任务。
-- **精准会话检测**：支持「仅从选中会话检测刷新时间」，避免多账号同 `plan_type` 下 `rate_limits` 串台。
-- **过期时间预警 & 快捷按钮**：若检测到 `resets_at` 已过期，界面会标红提醒，并提供「设为 +1 分钟」「设为 +5 小时」快捷按钮。
+- **精准会话检测**：支持「仅从选中会话检测额度重置时间」，避免多账号同 `plan_type` 下 `rate_limits` 串台。
+- **过期时间预警 & 快捷按钮**：重置时间已过时会标红并暂停排队。倒计时提供「1 分钟」「5 小时」快捷按钮。
 - **线程占用检测与防冲突提醒**：跨平台检测 `~/.codex/thread-writer-locks/<thread_id>.lock`（Windows 使用 `msvcrt.locking`，Linux/macOS 使用 `fcntl.flock`），实时显示 `空闲` / `占用中`；如果会话正在桌面端打开，避免盲目重发导致 `thread-store conflict`。
 - **自动重试 & 输出回显**：可配置缓冲秒数、最大重试次数（默认 1）与重试间隔（默认 20s）；日志记录 `stdout` 末尾 4 行与 `stderr` 摘要；遇到 `already has an active writer` 等锁冲突时跳过无效重试。
 - **实时搜索过滤**：按标题、会话 ID、`cwd` 快速检索最近 150 个非归档会话（只读模式访问 SQLite，不干扰 Codex 正常写入）。
@@ -53,6 +70,8 @@ python codex_auto_resume_gui.py
 ```
 
 ## 使用提醒
+
+- Windows 程序未做代码签名，macOS 应用使用临时签名，未经 Apple 公证。首次启动时系统可能提示风险。
 
 - **关闭桌面端对应会话窗口**：如果某个会话正在 ChatGPT/Codex 桌面端打开，会持有专属写入锁，导致 `codex exec resume` 报错 `thread-store conflict: thread <id> already has an active writer`。离开电脑前记得关掉对应会话窗口（工具内状态会显示为 `空闲`）。
 - **防止电脑休眠**：确保夜间电脑不会进入深度睡眠（Windows 电源选项 / macOS `caffeinate` / Linux 电源管理）。

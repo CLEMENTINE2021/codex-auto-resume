@@ -1,0 +1,181 @@
+import datetime
+import json
+import os
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import codex_auto_resume_gui as gui
+import i18n
+
+
+class SchedulingTests(unittest.TestCase):
+    def test_reset(self):
+        self.assertEqual(gui.target_time("reset", 100, reset=150, delay=30), (180, None))
+        self.assertEqual(gui.target_time("reset", 100), (None, "no_reset"))
+        self.assertEqual(gui.target_time("reset", 100, reset=90, delay=30), (None, "expired"))
+        self.assertEqual(gui.target_time("reset", 100, reset=150, delay=-1), (None, "invalid_buffer"))
+
+    def test_countdown(self):
+        stamp, error = gui.target_time("timer", 100.5, clock=(5, 0, 0))
+        self.assertIsNone(error)
+        self.assertEqual(gui.duration(stamp - 100.5), "05:00:00")
+        for clock in ((0, 0, 0), (0, 60, 0), (-2, 0, 0)):
+            self.assertEqual(gui.target_time("timer", 100, clock=clock), (None, "invalid_timer"))
+
+    def test_local_date(self):
+        stamp, error = gui.target_time("custom", 0, date="2032-02-29", clock=(8, 30, 5))
+        self.assertIsNone(error)
+        self.assertEqual(datetime.datetime.fromtimestamp(stamp), datetime.datetime(2032, 2, 29, 8, 30, 5))
+        self.assertEqual(gui.target_time("custom", stamp, date="2032-02-29"), (None, "past"))
+        self.assertEqual(gui.target_time("custom", 0, date="2026-02-29"), (None, "invalid_time"))
+
+    def test_locale(self):
+        for name, lang in (("zh_CN.UTF-8", "zh"), ("zh-Hant", "zh"), ("en_GB", "en"), ("fr", "en")):
+            self.assertEqual(i18n.language_code(name), lang)
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, {"LANGUAGE": "zh_TW:en"}):
+            self.assertEqual(i18n.system_language(), "zh")
+        with patch.object(sys, "platform", "darwin"), patch.object(subprocess, "check_output", return_value='(\n "zh-Hans-CN",\n "en"\n)'):
+            self.assertEqual(i18n.system_language(), "zh")
+        for key, pair in i18n.STRINGS.items():
+            formats = [sorted((k, f, c) for _, k, f, c in string.Formatter().parse(text) if k is not None)
+                       for text in pair]
+            self.assertEqual(*formats, msg=key)
+
+    def test_reset_file_cache_and_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.jsonl"
+            def write(stamp):
+                with log.open("a") as stream:
+                    print(json.dumps({"timestamp": str(stamp), "payload": {"rate_limits": {
+                        "limit_id": "codex", "plan_type": "plus", "primary": {"resets_at": stamp}
+                    }}}), file=stream)
+            write(100)
+            self.assertEqual(gui.find_latest_reset_in_file(log, "plus")["resets_at"], 100)
+            self.assertIsNone(gui.find_latest_reset_in_file(log, "pro"))
+            write(200)
+            self.assertEqual(gui.find_latest_reset_in_file(log, "plus")["resets_at"], 200)
+            self.assertIsNone(gui.detect_next_reset(None, "plus", True))
+
+    def test_success_never_retried_after_write_error(self):
+        app = object.__new__(gui.CodexAutoResumeApp)
+        app.lang = "zh"
+        app.log = lambda *args: None
+        task = gui.ScheduledTask("1", "test", {"id": "fake", "cwd": "."}, "Hello", 0, 1, 0)
+        with patch.object(gui, "find_codex_executable", return_value="codex"), \
+             patch.object(gui, "load_run_state", return_value={}), \
+             patch.object(gui, "save_run_state", side_effect=OSError), \
+             patch.object(gui, "is_thread_locked", return_value=False), \
+             patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            app._run_task_worker(task)
+            run.assert_called_once()
+            self.assertEqual(task.status, "done")
+
+
+@unittest.skipIf(sys.platform.startswith("linux") and not os.getenv("DISPLAY"), "Run with xvfb-run")
+class UITests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = Path(tmp.name) / "cfg.json"
+        self.threads = [dict(id=i, title=i, cwd=".", updated_at=1, rollout_path=i) for i in ("alpha", "beta")]
+        for key, value in dict(CONFIG_FILE=self.config, CODEX_DIR=tmp.name,
+                               system_language=lambda: "zh", load_accounts=lambda: [],
+                               load_recent_threads=lambda: self.threads,
+                               find_codex_executable=lambda: "fake", is_thread_locked=lambda _: False,
+                               detect_next_reset=lambda *args: None).items():
+            patcher = patch.object(gui, key, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.root = gui.tk.Tk()
+        self.errors = []
+        self.root.report_callback_exception = lambda *args: self.errors.append(args)
+        self.app = gui.CodexAutoResumeApp(self.root)
+        self.root.update()
+
+    def tearDown(self):
+        self.app._on_close()
+        self.assertFalse(self.errors)
+
+    def wait_until(self, condition):
+        start = time.monotonic()
+        while not condition():
+            self.root.update()
+            time.sleep(.01)
+            self.assertLess(time.monotonic() - start, 5, self.errors)
+
+    def language(self, code):
+        self.app.language_var.set(code)
+        self.app._language_changed()
+        self.root.update()
+
+    def test_language_and_queue(self):
+        app = self.app
+        self.assertIsNone(app.dialog)
+        self.assertIsNone(app.log_window)
+        self.assertEqual(app.message.get("1.0", "end-1c"), "继续")
+        self.language("en")
+        self.assertEqual(app.message.get("1.0", "end-1c"), "Continue")
+        app.message.insert("end", " testing")
+        self.root.update()
+        app.mode.set("timer")
+        app._show_mode()
+        app._preset(5, 0)
+        app._new_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.search_var.set("beta")
+        app.add_task_to_queue()
+        self.language("auto")
+        self.assertEqual(app.tasks["1"].thread["id"], "beta")
+        self.assertEqual(app.tasks["1"].text, "Continue testing")
+        self.assertEqual(app.message.get("1.0", "end-1c"), "Continue testing")
+        self.assertEqual(app.q_tree.set("1", "status"), "等待中")
+        app.cancel_selected_task()
+        app._open_log()
+        self.language("en")
+        self.wait_until(lambda: "Cancelled" in app.log_box.get("1.0", "end"))
+        app.clear_finished_tasks()
+        self.assertFalse(app.tasks)
+        self.assertEqual(app.lang, "en")
+        app._settings()
+        self.root.update()
+        self.root.grab_current().destroy()
+
+    def test_stale_result_and_missing_reset(self):
+        app = self.app
+        started, release = threading.Event(), threading.Event()
+        def slow(path, *args):
+            if path == "alpha":
+                started.set()
+                release.wait(timeout=3)
+                return {"resets_at": time.time()+100, "used_percent": 25, "plan_type": "plus"}
+            return None
+        with patch.object(gui, "detect_next_reset", slow):
+            app._new_task()
+            self.wait_until(started.is_set)
+            app.search_var.set("beta")
+            self.root.update()
+            self.assertTrue(app.add_btn.instate(["disabled"]))
+            release.set()
+            self.wait_until(lambda: not app.checking)
+            self.assertIsNone(app.reset_info)
+            self.assertTrue(app.add_btn.instate(["disabled"]))
+            self.assertTrue(app.now_btn.instate(["!disabled"]))
+            app._close_dialog()
+
+    def test_language_config(self):
+        self.language("en")
+        self.app._on_close()
+        self.assertEqual(gui.load_config()["language"], "en")
+        self.root = gui.tk.Tk()
+        self.app = gui.CodexAutoResumeApp(self.root)
+        self.root.update()
+        self.assertEqual(self.app.lang, "en")
+        self.assertEqual(self.app.message.get("1.0", "end-1c"), "Continue")

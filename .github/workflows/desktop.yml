@@ -1,0 +1,132 @@
+name: Build desktop release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+          - os: windows-2025
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.arch }}
+      - name: Install virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth
+      - name: Test scheduling and GUI
+        if: runner.os != 'Linux'
+        run: python -m unittest discover -s tests -v
+      - name: Test scheduling and GUI under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest discover -s tests -v
+      - run: python -m pip install pyinstaller==6.22.3
+      - name: Build and test Linux GUI
+        if: runner.os == 'Linux'
+        run: |
+          python -m PyInstaller --clean --onefile --windowed --noupx --name codex-auto-resume codex_auto_resume_gui.py
+          mkdir release
+          cp dist/codex-auto-resume release/
+          file release/codex-auto-resume
+          rc=0
+          xvfb-run -a timeout 10s release/codex-auto-resume >startup.log 2>&1 || rc=$?
+          cat startup.log
+          test "$rc" = 124
+          if grep -Ei 'Traceback|Failed to execute script' startup.log; then exit 1; fi
+          sha256sum release/codex-auto-resume
+      - name: Build and test Windows GUI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "codex-auto-resume-windows-$env:ARCH"
+          python -m PyInstaller --clean --onefile --windowed --noupx --name $name codex_auto_resume_gui.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -Type Directory release
+          Move-Item "dist/$name.exe" release/
+          $p = Start-Process "release/$name.exe" -PassThru
+          try {
+            foreach ($i in 1..45) {
+              Start-Sleep 1
+              $gui = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "Codex*" -or $_.MainWindowTitle -like "*Codex CLI*" }
+              if ($gui) { Write-Host $gui.MainWindowTitle; break }
+              if ($p.HasExited) { throw 'Early exit' }
+            }
+            if (!$gui) { Get-Process -Name $name | Format-List MainWindowTitle; throw 'Window missing' }
+          } finally { Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force }
+          Get-FileHash release/*.exe
+      - name: Build and test macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python -m PyInstaller --clean --onedir --windowed --name codex-auto-resume --osx-bundle-identifier com.github.clementine2021.codex-auto-resume codex_auto_resume_gui.py
+          mkdir release
+          zip="release/codex-auto-resume-macos-$ARCH.zip"
+          app=codex-auto-resume.app
+          codesign --force --deep --sign - "dist/$app"
+          ditto -c -k --keepParent "dist/$app" "$zip"
+          ditto -x -k "$zip" test
+          codesign --verify --deep --strict --verbose "test/$app"
+          exe="test/$app/Contents/MacOS/codex-auto-resume"
+          file "$exe"
+          "$exe" >startup.log 2>&1 &
+          pid=$!
+          sleep 7
+          cat startup.log
+          kill -0 "$pid"
+          if grep -Ei 'Traceback|Failed to execute script' startup.log; then exit 1; fi
+          kill "$pid"
+          shasum -a 256 "$zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Collect packages and create a draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir artifacts
+          mkdir release
+          cp artifacts/*/codex-auto-resume* release/
+          cd release
+          chmod +x codex-auto-resume
+          file codex-auto-resume*
+          for archive in *.zip; do unzip -tq "$archive"; done
+          test "$(ls -1 | wc -l)" -eq 5
+          sha256sum codex-auto-resume*
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Codex Auto Resume $GITHUB_REF_NAME" --notes "Desktop builds" codex-auto-resume*
