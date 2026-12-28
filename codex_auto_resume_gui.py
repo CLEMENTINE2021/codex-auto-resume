@@ -19,6 +19,7 @@ import tkinter as tk
 from functools import lru_cache
 from tkinter import font, messagebox, ttk
 
+from desktop_style import DesktopStyle, GREEN, INK, MUTED, PRIMARY, RED, SELECT, STRIPE
 from i18n import system_language, translate
 from scheduler import ScheduledTask, TaskScheduler
 from task_queue import QueueRow, TaskQueue
@@ -258,12 +259,11 @@ def _read_reset(path, plan_type, mtime_ns, size):
                 if plan_type and plan_type != "unknown" and rl.get("plan_type") != plan_type:
                     continue
                 resets_at = rl["primary"].get("resets_at")
-                used = rl["primary"].get("used_percent", 0.0)
                 ts = obj.get("timestamp", "")
                 if resets_at and (latest is None or ts > latest["recorded_at"]):
                     latest = {
                         "resets_at": int(resets_at),
-                        "used_percent": float(used),
+                        "used_percent": rl["primary"].get("used_percent"),
                         "plan_type": rl.get("plan_type"),
                         "recorded_at": ts,
                         "source_file": os.path.basename(path),
@@ -404,16 +404,45 @@ def find_codex_executable() -> str | None:
     return shutil.which("codex")
 
 
-MUTED = "#555555"
-PRIMARY, GREEN, RED = "#123b6a", "#176533", "#ae2215"
 FINAL = {"done", "failed"}
 STATE_LOCK = threading.Lock()
 
 
-def duration(seconds):
-    hours, remaining = divmod(max(0, math.ceil(seconds)), 3600)
+def classic_families(available, fallback):
+    """Choose installed UI faces, including localized names on Chinese Windows."""
+    names = {name.casefold(): name for name in available}
+
+    def first(*choices):
+        return next((names[name.casefold()] for name in choices if name.casefold() in names), fallback)
+
+    return {
+        "zh": first("SimSun", "宋体", "NSimSun", "新宋体", "WenQuanYi Zen Hei Sharp",
+                    "文泉驿点阵正黑", "Songti SC", "STSong", "Noto Serif CJK SC", "Noto Sans CJK SC"),
+        "en": first("Tahoma", "Microsoft Sans Serif", "Arial", "Liberation Sans", "Helvetica"),
+    }
+
+
+def remaining_percent(used):
+    """Preserve unknown readings instead of reporting a full quota."""
+    if isinstance(used, bool):
+        return None
+    try:
+        used = float(used)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(used) or used < 0:
+        return None
+    return round(max(0.0, 100.0 - used), 1)
+
+
+def duration(seconds) -> tuple[str, ...]:
+    """Omit leading zero units, keeping the smaller units stable as they tick."""
+    days, remaining = divmod(max(0, math.ceil(seconds)), 86400)
+    hours, remaining = divmod(remaining, 3600)
     minutes, seconds = divmod(remaining, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    parts = (days, hours, minutes, seconds)
+    first = next((i for i, value in enumerate(parts) if value), 3)
+    return (str(parts[first]), *(f"{value:02d}" for value in parts[first+1:]))
 
 
 def target_time(mode, now, *, reset=None, delay=0, clock=(0, 0, 0), date=""):
@@ -454,6 +483,7 @@ class CodexAutoResumeApp:
             self.preference = "auto"
         self.lang = self.system_lang if self.preference == "auto" else self.preference
         self.tasks = {}
+        self.copy_notice = None
         self.scheduler = TaskScheduler(lambda task: self._run_task_worker(task))
         self.task_counter = 0
         self.events = queue.SimpleQueue()
@@ -532,21 +562,17 @@ class CodexAutoResumeApp:
         root = self.root
         self.scale = max(1, min(root.winfo_fpixels("1i") / 96,
                                 root.winfo_screenwidth() / 850, root.winfo_screenheight() / 675))
-        family = font.nametofont("TkDefaultFont").actual("family")
-        if sys.platform == "win32":
-            family = "Segoe UI"
-        elif sys.platform.startswith("linux") and "Noto Sans CJK SC" in font.families():
-            family = "Noto Sans CJK SC"
-        self.body = (family, -self.p(14))
-        self.small = (family, -self.p(13))
-        self.bold = (family, -self.p(14), "bold")
+        default = font.nametofont("TkDefaultFont", root=root).actual("family")
+        self.families = classic_families(font.families(root), default)
+        family = self.families[self.lang]
+        # Shared Tk fonts let existing widgets follow a language change in place.
+        self.body = font.Font(root=root, family=family, size=-self.p(13))
+        self.small = font.Font(root=root, family=family, size=-self.p(12))
+        self.emphasis = font.Font(root=root, family=family, size=-self.p(13), weight="bold")
+        self.latin = font.Font(root=root, family=self.families["en"], size=-self.p(12))
         root.option_add("*Font", self.body)
-        style = ttk.Style(root)
-        style.configure(".", font=self.body)
-        style.configure("TButton", width=0, padding=(self.p(7), self.p(3)))
-        style.configure("Action.TButton", font=self.bold)
-        style.configure("Treeview", rowheight=self.p(26), font=self.small)
-        style.configure("Treeview.Heading", font=self.small)
+        self.local_time = tk.StringVar(value=time.strftime("%H:%M:%S"))
+        self.ui = DesktopStyle(self)
 
     def _label(self, parent, key=None, **opts):
         opts.setdefault("font", self.body)
@@ -556,42 +582,44 @@ class CodexAutoResumeApp:
         return ttk.Label(parent, text=self.t(key) if key else "", **opts)
 
     def _button(self, parent, key, command, style="TButton"):
-        widget = ttk.Button(parent, text=self.t(key), command=command, style=style)
+        image = self.ui.icons.get(key, "")
+        widget = ttk.Button(parent, text=self.t(key), command=command, style=style,
+                            image=image, compound="left")
         if widget.winfo_toplevel() == self.root:
             self.labels.append((widget, key))
         return widget
 
     def _build_ui(self):
         p = self.p
-        toolbar = ttk.Frame(self.root)
-        toolbar.pack(fill="x", padx=p(7), pady=(p(7), p(3)))
-        self.new_btn = self._button(toolbar, "new", self._new_task, "Action.TButton")
+        self.heading = self.ui.heading(self.root, self, self.t("queue"))
+        toolbar = ttk.Frame(self.root, style="Toolbar.TFrame", padding=(p(6), p(5)))
+        toolbar.pack(fill="x", padx=2, pady=(1, 0))
+        self.new_btn = self._button(toolbar, "new", self._new_task)
+        self.edit_btn = self._button(toolbar, "edit", self.edit_selected_task)
+        self.duplicate_btn = self._button(toolbar, "duplicate", self.duplicate_selected_task)
         self.cancel_btn = self._button(toolbar, "cancel", self.cancel_selected_task)
-        for button in (self.new_btn, self.cancel_btn):
-            button.pack(side="left", padx=p(2))
+        self.new_btn.pack(side="left", fill="y")
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=p(6))
+        for button in (self.edit_btn, self.duplicate_btn, self.cancel_btn):
+            button.pack(side="left", fill="y", padx=(0, p(3)))
         for key in ("en", "zh", "auto"):
             button = ttk.Radiobutton(toolbar, variable=self.language_var, value=key,
-                                     command=self._language_changed)
-            button.pack(side="right", padx=p(3))
+                                     style="Language.Choice.TRadiobutton", command=self._language_changed)
+            button.pack(side="right")
             self.labels.append((button, key))
+        ttk.Label(toolbar, image=self.ui.icons["globe"]).pack(side="right", padx=(0, p(3)))
 
-        bar = ttk.Frame(self.root)
-        bar.pack(side="bottom", fill="x", padx=p(7), pady=(0, p(5)))
-        self.counts = self._label(bar, font=self.small, relief="sunken", padding=p(3))
-        self.counts.pack(side="left", fill="x", expand=True)
-        hint = self._label(bar, font=self.small, relief="sunken", padding=p(3))
-        hint.pack(side="left", padx=p(3))
-        self.labels.append((hint, "shortcut"))
-        self.install_btn = self._button(bar, "install", self.install_codex_cli)
-        self.cli_label = self._label(bar, font=self.small, relief="sunken", padding=p(3))
+        bar = ttk.Frame(self.root, style="Chrome.TFrame")
+        bar.pack(side="bottom", fill="x", padx=p(4), pady=(0, p(4)))
+        self.counts = self._label(bar, font=self.small, style="Status.TLabel")
+        self.counts.pack(side="left", fill="both", expand=True)
+        self.shortcut = self._label(bar, font=self.small, style="Status.TLabel", fg=MUTED)
+        self.shortcut.pack(side="left", fill="y", padx=p(3))
+        self.install_btn = self._button(bar, "install", self.install_codex_cli, "Small.TButton")
+        self.cli_label = self._label(bar, font=self.small, style="Status.TLabel")
 
-        group = ttk.LabelFrame(self.root, padding=p(5))
-        self.labels.append((group, "queue"))
-        group.pack(fill="both", expand=True, padx=p(8), pady=(0, p(6)))
-        inset = ttk.Frame(group, relief="sunken", borderwidth=2, padding=2)
-        inset.pack(fill="both", expand=True)
-        self.q_tree = TaskQueue(inset, self)
-        self.q_tree.pack(fill="both", expand=True)
+        self.q_tree = TaskQueue(self.root, self)
+        self.q_tree.pack(fill="both", expand=True, padx=p(4), pady=p(4))
         self.root.bind("<Control-n>", lambda _: self._new_task())
         if sys.platform == "darwin":
             self.root.bind("<Command-n>", lambda _: self._new_task())
@@ -602,7 +630,16 @@ class CodexAutoResumeApp:
     def _table(self, parent, columns):
         table = ttk.Treeview(parent, columns=[key for key, _ in columns], height=1,
                              show="headings", selectmode="browse")
-        scroll = ttk.Scrollbar(parent, command=table.yview)
+        for key, width in columns:
+            table.column(key, width=self.p(width), minwidth=self.p(36), anchor="w")
+            table.heading(key, text=self.t(key), anchor="w")
+        self._scrollable(table)
+        return table
+
+    @staticmethod
+    def _scrollable(table):
+        scroll = ttk.Scrollbar(table.master, command=table.yview)
+
         def on_scroll(first, last):
             scroll.set(first, last)
             if float(first) <= 0 and float(last) >= 1:
@@ -610,11 +647,7 @@ class CodexAutoResumeApp:
             elif not scroll.winfo_manager():
                 scroll.pack(side="right", fill="y", before=table)
         table.configure(yscrollcommand=on_scroll)
-        for key, width in columns:
-            table.column(key, width=self.p(width), minwidth=self.p(36), anchor="w")
-            table.heading(key, text=self.t(key), anchor="w")
         table.pack(fill="both", expand=True)
-        return table
 
     def _default_message(self):
         self.message.delete("1.0", "end")
@@ -625,9 +658,20 @@ class CodexAutoResumeApp:
     def _language_changed(self):
         self.preference = self.language_var.get()
         self.lang = self.system_lang if self.preference == "auto" else self.preference
+        family = self.families[self.lang]
+        self.body.configure(family=family)
+        self.small.configure(family=family)
+        # A larger regular face keeps small Chinese bitmap strokes from merging.
+        compact_zh = self.lang == "zh" and self.p(13) <= 16
+        self.emphasis.configure(family=family, size=-self.p(14 if compact_zh else 13),
+                                weight="normal" if compact_zh else "bold")
         self.root.title(self.t("app"))
+        self.ui.title.configure(family=family)
+        self.heading.itemconfigure("title", text=self.t("queue"))
+        self.heading.itemconfigure("local", text=self.t("local"))
         for widget, key in self.labels:
             widget.configure(text=self.t(key))
+        self.shortcut.configure(text=self.t("shortcut", "Command" if sys.platform == "darwin" else "Ctrl"))
         self.q_tree.localize(self.t)
         self._render_cli()
         self._render_queue()
@@ -640,7 +684,7 @@ class CodexAutoResumeApp:
         box, mode, p = self.fields, self.mode.get(), self.p
         self.add_btn.configure(text=self.t("confirm_send" if mode == "now" else self.scheduled_action))
         if mode == "now":
-            self._label(box, "now_hint", fg=MUTED, font=self.small).pack(side="left", pady=p(5))
+            self._label(box, "now_hint", fg=MUTED, font=self.small).pack(side="left")
         elif mode == "reset":
             self._label(box, "delay").pack(side="left")
             ttk.Spinbox(box, from_=0, to=600, textvariable=self.buffer_var, width=5,
@@ -651,10 +695,10 @@ class CodexAutoResumeApp:
             if mode == "custom":
                 today = datetime.date.today()
                 dates = [(today + datetime.timedelta(days=i)).isoformat() for i in range(31)]
-                ttk.Combobox(box, textvariable=self.date, values=dates, width=12).pack(
+                ttk.Combobox(box, textvariable=self.date, values=dates, width=10, font=self.latin).pack(
                     side="left", padx=(0, p(8)))
                 for key, day in (("tomorrow", dates[1]), ("today", dates[0])):
-                    self._button(box, key, lambda d=day: self.date.set(d)).pack(side="right", padx=p(2))
+                    self._button(box, key, lambda d=day: self.date.set(d), "Small.TButton").pack(side="right", padx=p(2))
             else:
                 for key, h, m in (("five_hours", 5, 0), ("one_min", 0, 1)):
                     self._button(box, key, lambda h=h, m=m: self._preset(h, m)).pack(side="right", padx=p(2))
@@ -662,8 +706,8 @@ class CodexAutoResumeApp:
             for i, (name, var) in enumerate(zip(("hour", "minute", "second"), values)):
                 maximum = (999 if mode == "timer" else 23) if i == 0 else 59
                 ttk.Spinbox(box, from_=0, to=maximum, format="%02.0f", wrap=True, textvariable=var,
-                            width=4, justify="center", font=self.bold).pack(side="left")
-                self._label(box, name).pack(side="left", padx=p(5))
+                            width=3 if maximum == 999 else 2, justify="center", font=self.ui.clock).pack(side="left")
+                self._label(box, name, font=self.small).pack(side="left", padx=(p(2), p(5)))
         self.on_selection_change()
 
     def _preset(self, hours, minutes):
@@ -711,11 +755,12 @@ class CodexAutoResumeApp:
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.title(title)
-        w, h = self.p(width), self.p(height)
-        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width()-w)//2)
-        y = max(0, self.root.winfo_rooty() + (self.root.winfo_height()-h)//2)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w, h = min(self.p(width), sw), min(self.p(height), sh)
+        x = max(0, min(sw-w, self.root.winfo_rootx() + (self.root.winfo_width()-w)//2))
+        y = max(0, min(sh-h, self.root.winfo_rooty() + (self.root.winfo_height()-h)//2))
         win.geometry(f"{w}x{h}+{x}+{y}")
-        win.minsize(w, h)
+        win.minsize(self.p(830), self.p(480))
         win.transient(self.root)
         win.deiconify()
         win.grab_set()
@@ -734,11 +779,14 @@ class CodexAutoResumeApp:
         if task and not self.dialog:
             self._new_task(task, duplicate=True)
 
-    def copy_selected_message(self):
+    def copy_selected_message(self, event=None):
         task = self._selected_task()
-        if task:
+        if task and not self.dialog:
             self.root.clipboard_clear()
             self.root.clipboard_append(task.text)
+            self.copy_notice = (task.task_id, time.monotonic() + 1.5)
+            self.counts.configure(text=self.t("copied", task.task_id))
+            return "break"
 
     def _new_task(self, task=None, *, duplicate=False):
         if self.dialog:
@@ -767,91 +815,141 @@ class CodexAutoResumeApp:
         title = self.t("new_title")
         if task:
             title = self.t("duplicate_title" if duplicate else "edit_title", task.task_id)
-        win = self.dialog = self._window(title, 778, 620)
+        win = self.dialog = self._window(title, 920, 540)
         win.protocol("WM_DELETE_WINDOW", self._close_dialog)
         win.bind("<Escape>", lambda _: self._close_dialog())
-        panel = ttk.Frame(win, padding=p(9))
-        panel.pack(fill="both", expand=True)
-
-        footer = ttk.Frame(panel)
-        footer.pack(side="bottom", fill="x", pady=(p(7), 0))
-        self._button(footer, "back", self._close_dialog).pack(side="right")
+        self.ui.heading(win, self, title)
+        footer = ttk.Frame(win, style="Toolbar.TFrame", padding=(p(9), p(6)))
+        footer.pack(side="bottom", fill="x", padx=2, pady=(0, 2))
+        self._button(footer, "back", self._close_dialog).pack(side="right", fill="y")
         self.scheduled_action = "queue_add"
         if self.editing_task:
             self.scheduled_action = "requeue" if task.status in FINAL else "save"
         self.add_btn = self._button(footer, self.scheduled_action, self.add_task_to_queue, "Action.TButton")
         self.add_btn.pack(side="right", padx=p(6))
-        self.dialog_time = self._label(footer, font=self.bold)
-        self.dialog_time.pack(side="left")
+        self.dialog_time = self._label(footer, font=self.emphasis)
+        self.dialog_time.pack(side="left", fill="x", expand=True)
 
-        def section(key, side):
-            frame = ttk.LabelFrame(panel, text=self.t(key), padding=p(7))
-            frame.pack(side=side, fill="both" if side == "top" else "x", expand=side == "top")
-            return frame
-
-        options = section("options", "bottom")
-        self.scope_check = ttk.Checkbutton(options, text=self.t("scope"), variable=self.only_selected_var,
-                                           command=self.on_selection_change)
-        self.scope_check.pack(side="left")
-        for key, var, start, end in (("interval", self.retry_delay, 5, 300), ("retries", self.retries, 0, 5)):
-            ttk.Spinbox(options, textvariable=var, from_=start, to=end, width=4).pack(side="right")
-            self._label(options, key).pack(side="right", padx=(p(12), p(4)))
-
-        message_box = section("write", "bottom")
-        self._button(message_box, "reset_prompt", self._default_message).pack(side="right", padx=(p(7), 0))
-        self.message = tk.Text(message_box, width=1, height=3, font=self.body, wrap="word", undo=True,
-                               padx=p(5), pady=p(3), relief="sunken", borderwidth=2)
-        self.message.pack(fill="x", expand=True)
-        initial = task.text if task else self.cfg["text"]
-        self.custom_message = initial is not None
-        self.message.insert("1.0", initial if self.custom_message else self.t("default"))
-        self.message.edit_modified(False)
-
-        plan = section("plan", "bottom")
-        modes = ttk.Frame(plan)
-        modes.pack(fill="x")
-        self.mode_buttons = {}
-        for key in ("reset", "timer", "custom", "now"):
-            button = ttk.Radiobutton(modes, text=self.t(key), variable=self.mode, value=key,
-                                     command=self._show_mode)
-            button.pack(side="left", padx=(0, p(18)))
-            self.mode_buttons[key] = button
-        self._label(modes, "local", fg=MUTED, font=self.small).pack(side="right")
-        self.fields = ttk.Frame(plan)
-        self.fields.pack(fill="x", pady=p(5))
-        self.detect_label = self._label(plan, font=self.small)
-        self.detect_label.pack(fill="x")
-
-        sessions = section("pick", "top")
-        row = ttk.Frame(sessions)
-        row.pack(fill="x")
-        self._label(row, "account").pack(side="left")
-        self.refresh = self._button(row, "refresh", self.refresh_data)
-        self.refresh.pack(side="right")
-        self.acc_combo = ttk.Combobox(row, state="readonly", width=20)
-        self.acc_combo.pack(side="left", fill="x", expand=True, padx=p(8))
-        self.acc_combo.bind("<<ComboboxSelected>>", self.on_selection_change)
-        row = ttk.Frame(sessions)
-        row.pack(fill="x", pady=p(5))
-        self.search_var = tk.StringVar()
-        self._label(row, "search").pack(side="left")
-        self._button(row, "clear_search", lambda: self.search_var.set("")).pack(side="right")
-        search = ttk.Entry(row, textvariable=self.search_var)
-        search.pack(side="left", fill="x", expand=True, padx=p(8))
-        self.search_var.trace_add("write", lambda *_: self._apply_thread_filter())
-        self.id_label = self._label(sessions, font=self.small, fg=MUTED, width=1)
-        self.id_label.pack(side="bottom", fill="x", pady=(p(3), 0))
-        listing = ttk.Frame(sessions)
-        listing.pack(fill="both", expand=True)
-        self.tree = self._table(listing, (("session", 346), ("folder", 177), ("updated", 168)))
-        self.tree.bind("<<TreeviewSelect>>", self._row_changed)
-        self.empty_sessions = self._label(listing, anchor="center", fg=MUTED)
+        panel = ttk.Frame(win, style="Chrome.TFrame")
+        panel.pack(fill="both", expand=True, padx=p(5), pady=p(5))
+        panel.columnconfigure(0, weight=42, uniform="pane")
+        panel.columnconfigure(1, weight=58, uniform="pane")
+        panel.rowconfigure(1, weight=1)
+        # Let the session list and message editor absorb changes in window size.
+        sessions = ttk.Frame(panel, style="Toolbar.TFrame", padding=p(9))
+        sessions.grid(column=0, row=0, rowspan=3, sticky="nsew", padx=(0, p(5)))
+        plan = ttk.Frame(panel, style="Toolbar.TFrame", padding=p(9))
+        plan.grid(column=1, row=0, sticky="ew")
+        message_box = ttk.Frame(panel, style="Toolbar.TFrame", padding=p(9))
+        message_box.grid(column=1, row=1, sticky="nsew", pady=p(5))
+        options = ttk.Frame(panel, style="Toolbar.TFrame", padding=p(9))
+        options.grid(column=1, row=2, sticky="ew")
+        search = self._session_picker(sessions)
+        self._schedule_fields(plan)
+        self._message_editor(message_box, task)
+        self._task_options(options)
         self.selected_id = None
         self.accounts, self.all_threads, self.filtered_threads = [], [], []
         self._show_mode()
         self._render_queue()
         self.refresh_data()
         search.focus_set()
+
+    def _section(self, parent, number, key):
+        p = self.p
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, p(8)))
+        ttk.Label(row, text=str(number), anchor="center", foreground="white", background=PRIMARY,
+                  font=self.latin, padding=(p(6), p(2))).pack(side="left")
+        self._label(row, key, font=self.emphasis, fg=PRIMARY).pack(side="left", padx=p(6))
+        return row
+
+    def _session_picker(self, parent):
+        p = self.p
+        header = self._section(parent, 1, "pick")
+        self.refresh = self._button(header, "refresh", self.refresh_data, "Small.TButton")
+        self.refresh.pack(side="right")
+        self.acc_combo = ttk.Combobox(parent, state="readonly", width=1, font=self.small)
+        self.acc_combo.pack(fill="x")
+        self.acc_combo.bind("<<ComboboxSelected>>", self.on_selection_change)
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=p(7))
+        self.search_var = tk.StringVar()
+        ttk.Label(row, image=self.ui.icons["search"]).pack(side="left")
+        self._button(row, "clear_search", lambda: self.search_var.set(""), "Small.TButton").pack(
+            side="right", padx=(p(5), 0))
+        search = ttk.Entry(row, textvariable=self.search_var, width=1)
+        search.pack(fill="x", expand=True)
+        hint = self._label(search, "search", font=self.small, fg=MUTED, background="white", cursor="xterm")
+        hint.bind("<Button-1>", lambda _: search.focus_set())
+
+        def filter_sessions(*_):
+            if self.search_var.get():
+                hint.place_forget()
+            else:
+                hint.place(x=p(8), rely=.5, anchor="w")
+            self._apply_thread_filter()
+
+        hint.place(x=p(8), rely=.5, anchor="w")
+        self.search_var.trace_add("write", filter_sessions)
+        self.id_label = self._label(parent, font=self.small, fg=MUTED, width=1, justify="left")
+        self.id_label.pack(side="bottom", fill="x", pady=(p(7), 0))
+        listing = ttk.Frame(parent, style="Inset.TFrame", padding=2)
+        listing.pack(fill="both", expand=True)
+        self.tree = self._table(listing, (("session", 157), ("folder", 68), ("updated", 95)))
+        self.tree.tag_configure("alternate", background=STRIPE)
+        self.tree.bind("<<TreeviewSelect>>", self._row_changed)
+        self.empty_sessions = self._label(listing, anchor="center", fg=MUTED, background="white")
+        return search
+
+    def _schedule_fields(self, parent):
+        p = self.p
+        header = self._section(parent, 2, "plan")
+        self.quota_label = self._label(header, font=self.small, fg=PRIMARY)
+        self.quota_label.pack(side="right")
+        modes = ttk.Frame(parent)
+        modes.pack(fill="x")
+        self.mode_buttons = {}
+        for col, key in enumerate(("reset", "timer", "custom", "now")):
+            modes.columnconfigure(col, weight=1, uniform="time")
+            button = ttk.Radiobutton(modes, text=self.t(key), variable=self.mode, value=key,
+                                     command=self._show_mode, style="Choice.TRadiobutton")
+            button.grid(row=0, column=col, sticky="ew")
+            self.mode_buttons[key] = button
+        self.fields = ttk.Frame(parent, height=p(34))
+        self.fields.pack_propagate(False)
+        self.fields.pack(fill="x", pady=(p(7), p(4)))
+        self.detect_label = self._label(parent, font=self.small, width=1)
+        self.detect_label.pack(fill="x")
+
+    def _message_editor(self, parent, task):
+        p = self.p
+        header = self._section(parent, 3, "write")
+        self._button(header, "reset_prompt", self._default_message, "Small.TButton").pack(side="right")
+        frame = ttk.Frame(parent, style="Inset.TFrame", padding=2)
+        frame.pack(fill="both", expand=True)
+        self.message = tk.Text(frame, width=1, height=2, font=self.body, wrap="word", undo=True,
+                               padx=p(7), pady=p(5), spacing3=p(2), highlightthickness=0, bd=0,
+                               background="white", foreground=INK, insertbackground=INK,
+                               selectbackground=SELECT, selectforeground="white")
+        self._scrollable(self.message)
+        initial = task.text if task else self.cfg["text"]
+        self.custom_message = initial is not None
+        self.message.insert("1.0", initial if self.custom_message else self.t("default"))
+        self.message.edit_modified(False)
+
+    def _task_options(self, parent):
+        p = self.p
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, p(6)))
+        self._label(row, "options", fg=PRIMARY, font=self.emphasis).pack(side="left")
+        self.scope_check = ttk.Checkbutton(row, text=self.t("scope"), variable=self.only_selected_var,
+                                           command=self.on_selection_change)
+        self.scope_check.pack(side="right")
+        for key, var, start, end in (("retries", self.retries, 0, 5), ("interval", self.retry_delay, 5, 300)):
+            self._label(parent, key).pack(side="left", padx=(0, p(5)))
+            ttk.Spinbox(parent, textvariable=var, from_=start, to=end, width=4, justify="center").pack(
+                side="left", padx=(0, p(20)))
 
     def _cancel_scan(self):
         self.scan_version += 1
@@ -928,8 +1026,9 @@ class CodexAutoResumeApp:
         for i, thread in enumerate(self.filtered_threads):
             if thread["id"] == self.last_thread:
                 selected = str(i)
-            updated = fmt_ts(thread["updated_at"]) if thread["updated_at"] else "—"
-            self.tree.insert("", "end", iid=str(i), values=(
+            updated = (datetime.datetime.fromtimestamp(thread["updated_at"]).strftime("%m-%d %H:%M")
+                       if thread["updated_at"] else "—")
+            self.tree.insert("", "end", iid=str(i), tags=("alternate",) if i % 2 else (), values=(
                 thread["title"] or thread["id"], os.path.basename(thread["cwd"]) or thread["cwd"], updated))
         if self.filtered_threads:
             self.empty_sessions.place_forget()
@@ -958,6 +1057,7 @@ class CodexAutoResumeApp:
     def on_selection_change(self, event=None):
         self._cancel_scan()
         self.reset_info = None
+        self.quota_label.configure(text="")
         self.checking = False
         account, thread = self._selected_account(), self._selected_thread()
         if account:
@@ -966,12 +1066,13 @@ class CodexAutoResumeApp:
             self.last_account = None
         if not thread:
             self.selected_id = None
-            self.id_label.configure(text="")
+            self.id_label.configure(text="\n\n")
             self.detect_label.configure(text="—")
             self._preview()
             return
         self.selected_id = self.last_thread = thread["id"]
-        self.id_label.configure(text=f"{thread['id']}   ·   {thread['cwd']}")
+        updated = fmt_ts(thread["updated_at"]) if thread["updated_at"] else "—"
+        self.id_label.configure(text=f"{self.t('updated')}  {updated}\n{thread['cwd']}\n{thread['id']}")
         self.checking = self.mode.get() == "reset"
         self._update_detection_label(thread)
         self._preview()
@@ -998,6 +1099,12 @@ class CodexAutoResumeApp:
                     messagebox.showerror(self.t("warning"), self.t("error", str(info)), parent=self.dialog)
                 else:
                     self.reset_info = info
+                    if info:
+                        remaining = remaining_percent(info.get("used_percent"))
+                        quota = self.t("quota_unknown") if remaining is None else self.t("remaining", remaining)
+                        if info.get("plan_type"):
+                            quota += "  ·  " + info["plan_type"]
+                        self.quota_label.configure(text=quota)
                 self._update_detection_label(thread)
                 self._preview()
             if self.scan_pending:
@@ -1015,9 +1122,7 @@ class CodexAutoResumeApp:
         if self.mode.get() == "timer":
             parts.append(self.t("starts"))
         if self.reset_info:
-            info = self.reset_info
-            parts += [self.t("reset_at", fmt_ts(info["resets_at"])),
-                      self.t("usage", info["used_percent"], info["plan_type"] or "—")]
+            parts.append(self.t("reset_at", fmt_ts(self.reset_info["resets_at"])))
         self.detect_label.configure(text="   ·   ".join(parts), foreground=RED if busy else GREEN)
 
     def add_task_to_queue(self):
@@ -1115,29 +1220,30 @@ class CodexAutoResumeApp:
         self._render_queue()
 
     def _queue_buttons(self):
-        self.cancel_btn.configure(state="normal" if self.can_cancel_selected() else "disabled")
+        for button, enabled in ((self.cancel_btn, self.can_cancel_selected()),
+                                (self.edit_btn, self.can_edit_selected()),
+                                (self.duplicate_btn, self._selected_task() and not self.dialog)):
+            if button.instate(["!disabled"]) != bool(enabled):
+                button.configure(state="normal" if enabled else "disabled")
 
     def queue_row(self, task, now, locks):
         """Format visible tasks only. Check each visible session just once per refresh."""
         status = task.status
         active = status not in FINAL
-        waiting = status in ("waiting", "retrying")
-        seconds = task.target_ts - now
+        seconds = task.target_ts - now if status in ("waiting", "retrying") else 0
         session_id = task.thread["id"]
         if active and session_id not in locks:
             locks[session_id] = is_thread_locked(session_id)
-        busy = active and locks[session_id]
         return QueueRow(
             task_id=task.task_id,
-            countdown=duration(seconds) if waiting else "—",
+            countdown=duration(seconds),
             session=task.thread["title"] or session_id,
             message=task.summary,
-            scheduled=fmt_ts(task.target_ts),
+            scheduled=datetime.datetime.fromtimestamp(task.target_ts).strftime("%H:%M:%S"),
             account=task.account_email,
-            status=self.t("editing" if task.editing and active else status),
-            lock=self.t("busy" if busy else "free") if active else "",
-            active=active, urgent=waiting and seconds <= 60,
-            warning=busy or status == "failed",
+            status="editing" if task.editing and active else status,
+            active=active, urgent=0 < seconds <= 60,
+            busy=active and locks[session_id],
         )
 
     def _render_queue(self):
@@ -1145,11 +1251,19 @@ class CodexAutoResumeApp:
         active = sum(t.status not in FINAL for t in rows)
         self.q_tree.update_rows(rows)
         counts = self.t("counts", active, len(rows)-active, len(rows))
+        # The existing queue tick restores the counts without another timer or a popup.
+        if self.copy_notice:
+            tid, until = self.copy_notice
+            if tid in self.tasks and time.monotonic() < until:
+                counts = self.t("copied", tid)
+            else:
+                self.copy_notice = None
         if self.counts.cget("text") != counts:
             self.counts.configure(text=counts)
         self._queue_buttons()
 
     def _tick(self):
+        self.local_time.set(time.strftime("%H:%M:%S", time.localtime(time.time())))
         if self.tasks:
             self._render_queue()
         if self.dialog:

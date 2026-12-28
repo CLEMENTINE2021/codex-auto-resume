@@ -16,6 +16,13 @@ import i18n
 
 
 class SchedulingTests(unittest.TestCase):
+    def test_classic_font_preferences_and_fallbacks(self):
+        self.assertEqual(gui.classic_families(["Arial", "Tahoma", "宋体", "Microsoft Sans Serif"], "UI"),
+                         {"zh": "宋体", "en": "Tahoma"})
+        self.assertEqual(gui.classic_families(["WenQuanYi Zen Hei Sharp", "Liberation Sans"], "UI"),
+                         {"zh": "WenQuanYi Zen Hei Sharp", "en": "Liberation Sans"})
+        self.assertEqual(gui.classic_families([], "UI"), {"zh": "UI", "en": "UI"})
+
     def test_now_uses_current_time(self):
         self.assertEqual(gui.target_time("now", 123.5), (123.5, None))
 
@@ -28,7 +35,11 @@ class SchedulingTests(unittest.TestCase):
     def test_countdown(self):
         stamp, error = gui.target_time("timer", 100.5, clock=(5, 0, 0))
         self.assertIsNone(error)
-        self.assertEqual(gui.duration(stamp - 100.5), "05:00:00")
+        self.assertEqual(gui.duration(stamp - 100.5), ("5", "00", "00"))
+        self.assertEqual(gui.duration(86400), ("1", "00", "00", "00"))
+        self.assertEqual(gui.duration(60), ("1", "00"))
+        self.assertEqual(gui.duration(0.5), ("1",))
+        self.assertEqual(gui.duration(-1), ("0",))
         for clock in ((0, 0, 0), (0, 60, 0), (-2, 0, 0)):
             self.assertEqual(gui.target_time("timer", 100, clock=clock), (None, "invalid_timer"))
 
@@ -60,11 +71,19 @@ class SchedulingTests(unittest.TestCase):
                         "limit_id": "codex", "plan_type": "plus", "primary": {"resets_at": stamp}
                     }}}), file=stream)
             write(100)
-            self.assertEqual(gui.find_latest_reset_in_file(log, "plus")["resets_at"], 100)
+            info = gui.find_latest_reset_in_file(log, "plus")
+            self.assertEqual(info["resets_at"], 100)
+            self.assertIsNone(info["used_percent"])
             self.assertIsNone(gui.find_latest_reset_in_file(log, "pro"))
             write(200)
             self.assertEqual(gui.find_latest_reset_in_file(log, "plus")["resets_at"], 200)
             self.assertIsNone(gui.detect_next_reset(None, "plus", True))
+
+    def test_remaining_quota_boundaries_and_missing_values(self):
+        for used, left in ((0, 100), (80, 20), ("82.5", 17.5), (100, 0), (105, 0)):
+            self.assertEqual(gui.remaining_percent(used), left)
+        for used in (None, "", True, -1, "unknown", "nan", "inf"):
+            self.assertIsNone(gui.remaining_percent(used))
 
     def test_success_never_retried_after_write_error(self):
         app = object.__new__(gui.CodexAutoResumeApp)
@@ -154,6 +173,25 @@ class UITests(unittest.TestCase):
         self.assertEqual(results, [2, True])
         self.assertEqual(app.pending_jobs, 0)
 
+    def test_language_updates_shared_fonts_and_clears_cached_text_widths(self):
+        app = self.app
+        table = app.q_tree
+        for lang in ("en", "zh", "en"):
+            table.fit("small", "test label", 25)
+            self.language(lang)
+            self.assertEqual(table.fit.cache_info().currsize, 0)
+            self.assertIs(table.small, app.small)
+            self.assertIs(table.emphasis, app.emphasis)
+            for face in (app.body, app.small, app.emphasis):
+                self.assertEqual(face.cget("family"), app.families[lang])
+            for face in (table.latin, *table.digits):
+                self.assertEqual(face.cget("family"), app.families["en"])
+            self.assertGreater(abs(table.digits[0].cget("size")), abs(app.emphasis.cget("size")))
+            self.assertEqual(str(table.menu.cget("font")), str(app.body))
+            app._new_task()
+            self.assertEqual(str(app.message.cget("font")), str(app.body))
+            app._close_dialog()
+
     def test_language_and_queue(self):
         app = self.app
         self.assertIsNone(app.dialog)
@@ -186,6 +224,25 @@ class UITests(unittest.TestCase):
         self.assertFalse(app.tasks)
         self.assertEqual(app.lang, "en")
 
+
+    def test_remaining_quota_is_localized_and_cleared_on_selection_change(self):
+        app = self.app
+        for lang, expected in (("zh", "剩余 20%"), ("en", "20% remaining")):
+            self.language(lang)
+            data = {"resets_at": time.time()+600, "used_percent": 80, "plan_type": "plus"}
+            with patch.object(gui, "detect_next_reset", return_value=data):
+                app._new_task()
+                self.wait_until(lambda: app.reset_info is not None)
+                self.assertEqual(app.quota_label.cget("text"), expected + "  ·  plus")
+                data.pop("used_percent")
+                app.search_var.set("beta")
+                self.assertEqual(app.quota_label.cget("text"), "")
+                self.wait_until(lambda: app.reset_info is not None)
+                self.assertIn(app.t("quota_unknown"), app.quota_label.cget("text"))
+                self.assertTrue(app.add_btn.instate(["!disabled"]))
+                app.mode_buttons["timer"].invoke()
+                self.assertEqual(app.quota_label.cget("text"), "")
+                app._close_dialog()
 
     def test_stale_result_and_missing_reset(self):
         app = self.app
@@ -331,6 +388,57 @@ class UITests(unittest.TestCase):
         app.message.insert("end", name)
         app.add_btn.invoke()
         return app._selected_task()
+
+    def test_toolbar_actions_follow_selection_and_task_state(self):
+        app = self.app
+        actions = (app.edit_btn, app.duplicate_btn, app.cancel_btn)
+        self.assertTrue(all(button.instate(["disabled"]) for button in actions))
+        task = self.add_timer("beta")
+        self.assertTrue(all(button.instate(["!disabled"]) for button in actions))
+        app.edit_btn.invoke()
+        self.wait_until(app._selected_thread)
+        self.assertIs(app.editing_task, task)
+        app._close_dialog()
+        task.status = "sending"
+        app._render_queue()
+        self.assertTrue(app.edit_btn.instate(["disabled"]))
+        self.assertTrue(app.cancel_btn.instate(["disabled"]))
+        app.duplicate_btn.invoke()
+        self.wait_until(app._selected_thread)
+        self.assertIsNone(app.editing_task)
+        self.assertEqual(app.message.get("1.0", "end-1c"), task.text)
+        app._close_dialog()
+        task.status = "done"
+        app._render_queue()
+        self.assertTrue(app.edit_btn.instate(["!disabled"]))
+        self.assertTrue(app.cancel_btn.instate(["disabled"]))
+        app.q_tree.select(None)
+        self.assertTrue(all(button.instate(["disabled"]) for button in actions))
+
+    def test_time_modes_keep_editor_and_footer_in_place(self):
+        app = self.app
+        for language in ("zh", "en"):
+            self.language(language)
+            self.assertEqual(app.heading.itemcget("title", "text"), app.t("queue"))
+            app.new_btn.invoke()
+            self.wait_until(app._selected_thread)
+            width, height = app.dialog.minsize()
+            app.dialog.geometry(f"{width}x{height}")
+            self.root.update()
+            editor = app.message.winfo_rooty()
+            footer = app.add_btn.winfo_rooty()
+            self.assertLess(app.tree.winfo_rootx() + app.tree.winfo_width(), app.message.winfo_rootx())
+            for mode, button in app.mode_buttons.items():
+                with self.subTest(language=language, mode=mode):
+                    button.invoke()
+                    self.root.update()
+                    self.assertTrue(button.instate(["selected"]))
+                    self.assertEqual(app.message.winfo_rooty(), editor)
+                    self.assertEqual(app.add_btn.winfo_rooty(), footer)
+                    self.assertGreater(app.message.winfo_height(), app.body.metrics("linespace"))
+                    for widget in app.fields.winfo_children():
+                        self.assertTrue(widget.winfo_ismapped(), widget)
+            app._close_dialog()
 
     def test_context_menu_enters_correct_row_and_updates_in_place(self):
         app = self.app
@@ -536,6 +644,274 @@ class UITests(unittest.TestCase):
         self.assertFalse(app.q_tree.rows)
         self.assertEqual(app.finished_ids(), [])
 
+    def test_busy_warning_shares_the_status_column_and_keeps_failures_distinct(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        now = time.time()
+        for tid in ("1", "2"):
+            app.tasks[tid] = gui.ScheduledTask(tid, "test", self.threads[0], "msg", now+120, 1, 5)
+        app.tasks["2"].status = "failed"
+        with patch.object(gui, "is_thread_locked", return_value=True):
+            for lang in ("zh", "en"):
+                self.language(lang)
+                self.assertEqual(len(table.heads), 5)
+                self.assertEqual(table.heads[-1].cget("text"), app.t("status"))
+                table.widths[2] += table.widths[-1] - table.minimums[-1]
+                table.widths[-1] = table.minimums[-1]
+                table._position_headers()
+                status, failed = canvas.find_withtag("status")
+                warning, blank = canvas.find_withtag("warning")
+                self.assertEqual(canvas.itemcget(status, "text"), app.t("waiting"))
+                self.assertEqual(canvas.itemcget(warning, "text"), app.t("lock_title"))
+                self.assertEqual(canvas.itemcget(blank, "text"), "")
+                self.assertEqual(canvas.itemcget(failed, "text"), app.t("failed"))
+                self.assertEqual(canvas.itemcget(failed, "fill"), table.alert)
+                self.assertEqual(canvas.itemcget(warning, "fill"), table.alert)
+                self.assertNotEqual(canvas.itemcget(status, "fill"), table.alert)
+                self.assertLess(canvas.coords(status)[1], canvas.coords(warning)[1])
+                for item in (status, warning, failed, "warning_icon"):
+                    left, _, right, _ = canvas.bbox(item)
+                    self.assertGreaterEqual(left, sum(table.widths[:-1]))
+                    self.assertLessEqual(right, sum(table.widths))
+
+    def test_status_icons_follow_state_without_rebuilding_rows(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        task = gui.ScheduledTask("1", "test", self.threads[0], "msg", time.time()+120, 1, 5)
+        app.tasks["1"] = task
+        app._render_queue()
+        items = canvas.find_all()
+        icons = set()
+        for state in ("waiting", "editing", "sending", "retrying", "done", "failed"):
+            task.editing = state == "editing"
+            task.status = "waiting" if task.editing else state
+            app._render_queue()
+            self.assertEqual(canvas.find_all(), items)
+            self.assertEqual(canvas.itemcget("status", "text"), app.t(state))
+            self.assertEqual(canvas.itemcget("warning", "state"), "hidden")
+            self.assertEqual(canvas.itemcget("warning", "text"), "")
+            image = canvas.itemcget("status_icon", "image")
+            self.assertEqual(image, str(table.icons[state]))
+            self.assertLess(canvas.bbox("status_icon")[2], canvas.bbox("status")[0])
+            icons.add(image)
+        self.assertEqual(len(icons), 6)
+
+    def test_lock_changes_preserve_selection_status_and_column_widths(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        task = gui.ScheduledTask("1", "test", self.threads[0], "msg", time.time()+120, 1, 5)
+        task.status = "retrying"
+        app.tasks["1"] = task
+        app._render_queue()
+        table.select("1")
+        widths, items = table.widths.copy(), canvas.find_all()
+        center = canvas.coords("status")[1]
+        with patch.object(gui, "is_thread_locked", side_effect=[True, False]) as check:
+            for busy in (True, False):
+                app._render_queue()
+                self.assertEqual(table.selected, "1")
+                self.assertEqual(table.widths, widths)
+                self.assertEqual(canvas.find_all(), items)
+                self.assertEqual(canvas.itemcget("status", "text"), app.t("retrying"))
+                for tag in ("warning", "warning_icon"):
+                    self.assertEqual(canvas.itemcget(tag, "state"), "normal" if busy else "hidden")
+                if busy:
+                    self.assertEqual(canvas.itemcget("warning", "fill"), table.selected_urgent)
+                    self.assertEqual(canvas.itemcget("warning_icon", "image"), str(table.icons["warning"]))
+                    self.assertLess(canvas.bbox("warning_icon")[2], canvas.bbox("warning")[0])
+                    self.assertLess(canvas.coords("status")[1], center)
+                else:
+                    self.assertEqual(canvas.itemcget("warning", "text"), "")
+                    self.assertEqual(canvas.coords("status")[1], center)
+            task.status = "done"
+            app._render_queue()
+            self.assertEqual(check.call_count, 2)
+
+    def test_queue_uses_native_selection_and_keeps_the_last_minute_visible(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        style = gui.ttk.Style(self.root)
+        now = time.time()
+        app.tasks["1"] = gui.ScheduledTask("1", "test", self.threads[0], "msg", now+61, 1, 5)
+        with patch.object(gui.time, "time", return_value=now) as clock:
+            app._render_queue()
+            table.select("1")
+            for tag, key in (("row", "background"), ("session", "foreground"), ("time", "foreground")):
+                expected = style.lookup("Treeview", key, ("selected", "focus"))
+                self.assertEqual(self.root.winfo_rgb(canvas.itemcget(tag, "fill")),
+                                 self.root.winfo_rgb(expected))
+            self.assertEqual(canvas.itemcget("countdown", "fill"), table.highlight_text)
+            clock.return_value += 1
+            app._render_queue()
+            self.assertEqual(canvas.itemcget("countdown", "fill"), table.selected_urgent)
+            table.select(None)
+            self.assertEqual(canvas.itemcget("countdown", "fill"), table.urgent)
+            self.assertEqual(canvas.itemcget("row", "fill"), table.paper)
+
+    def test_queue_headers_stay_aligned_when_scrollbar_appears_and_disappears(self):
+        app = self.app
+        table = app.q_tree
+        full_width = table.body.winfo_width()
+        page = table._page()
+        for n in (0, page, page+1, 1, 0):
+            app.tasks = {str(i): gui.ScheduledTask(str(i), "test", self.threads[0], "msg",
+                                                   time.time()+120, 1, 5) for i in range(n)}
+            app._render_queue()
+            self.root.update()
+            self.assertEqual(bool(table.scroll.winfo_manager()), n > page)
+            self.assertEqual(table.header.winfo_width(), table.body.winfo_width())
+            self.assertEqual(sum(table.widths), table.body.winfo_width())
+            self.assertEqual([h.winfo_width() for h in table.heads], table.widths)
+            self.assertTrue(all(h.winfo_height() > 1 for h in table.heads))
+            if n <= page:
+                self.assertEqual(table.body.winfo_width(), full_width)
+
+    def test_five_and_six_column_settings_place_warnings_in_status(self):
+        table = self.app.q_tree
+        expected = [0.1, 0.2, 0.4, 0.1, 0.2]
+        for shares in (expected, [0.1, 0.2, 0.4, 0.1, 0.05, 0.15]):
+            self.app.cfg["queue_column_shares"] = shares
+            for lang in ("zh", "en"):
+                self.language(lang)
+                growth = [w - m for w, m in zip(table.widths, table.minimums)]
+                self.assertEqual(len(growth), 5)
+                for actual, share in zip(growth, expected):
+                    self.assertAlmostEqual(actual, sum(growth) * share, delta=1)
+                for h, minimum in zip(table.heads, table.minimums):
+                    self.assertLessEqual(h.winfo_reqwidth(), minimum)
+
+    def test_queue_shows_only_local_send_time_under_countdown_at_minimum_width(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+
+        def values(tag):
+            return [text for item in canvas.find_withtag(tag)
+                    if (text := canvas.itemcget(item, "text"))]
+
+        now = datetime.datetime(2032, 2, 28, 23, 59, 59).timestamp()
+        for tid, delay, status in (("1", 63, "waiting"), ("2", -60, "done")):
+            task = gui.ScheduledTask(tid, "test", self.threads[0], "message", now+delay, 1, 5)
+            task.status = status
+            app.tasks[tid] = task
+        with patch.object(gui.time, "time", return_value=now):
+            for lang, units in (("zh", ["分", "秒"]), ("en", ["m", "s"])):
+                self.language(lang)
+                table.widths[2] += table.widths[1] - table.minimums[1]
+                table.widths[1] = table.minimums[1]
+                table._position_headers()
+                self.assertEqual(values("countdown"), ["1", "03", "0"])
+                self.assertEqual(values("unit"), [*units, app.t("second")])
+                self.assertEqual(values("time"), ["00:01:02", "23:58:59"])
+                self.assertFalse(values("relative_day"))
+                self.assertEqual(values("account"), ["test", "test"])
+                stamp = canvas.bbox("time")
+                self.assertGreaterEqual(stamp[0], table.widths[0] + app.p(5))
+                self.assertLessEqual(stamp[2], sum(table.widths[:2]) - app.p(5))
+                self.assertLess(canvas.coords("countdown")[1], canvas.coords("time")[1])
+                self.assertEqual(canvas.coords("time")[0], table.widths[0] + table.widths[1]//2)
+        with patch.object(gui.time, "time", return_value=now+1):
+            app._render_queue()
+            self.assertEqual(values("time")[0], "00:01:02")
+            self.assertEqual(values("countdown"), ["1", "02", "0"])
+
+    def test_units_roll_over_without_moving_send_time(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        target = datetime.datetime(2032, 2, 29, 3, 4, 5).timestamp()
+        task = gui.ScheduledTask("1", "test", self.threads[0], "message", target, 1, 5)
+        app.tasks["1"] = task
+        table.widths[2] += table.widths[1] - table.minimums[1]
+        table.widths[1] = table.minimums[1]
+        table._position_headers()
+        with patch.object(gui.time, "time", return_value=target-3600000):
+            app._render_queue()
+        stamp = canvas.coords("time")
+        items = canvas.find_all()
+        for remaining, units, digits in (
+                (3599999, "天时分秒", "41155959"), (3909, "时分秒", "10509"),
+                (61, "分秒", "101"), (60, "分秒", "100"), (59, "秒", "59"), (1, "秒", "1"),
+                (0, "秒", "0"), (-1, "秒", "0")):
+            with patch.object(gui.time, "time", return_value=target-remaining):
+                app._render_queue()
+            self.assertEqual(canvas.find_all(), items)
+            self.assertEqual(canvas.coords("time"), stamp)
+            self.assertEqual(canvas.itemcget("time", "text"), "03:04:05")
+            for tag, expected in (("countdown", digits), ("unit", units)):
+                text = "".join(canvas.itemcget(i, "text") for i in canvas.find_withtag(tag))
+                self.assertEqual(text, expected)
+                for item in canvas.find_withtag(tag):
+                    if canvas.itemcget(item, "text"):
+                        left, _, right, _ = canvas.bbox(item)
+                        self.assertGreaterEqual(left, table.widths[0])
+                        self.assertLessEqual(right, sum(table.widths[:2]))
+        for status in ("sending", "done", "failed"):
+            task.status = status
+            app._render_queue()
+            self.assertEqual(canvas.itemcget("time", "text"), "03:04:05")
+            self.assertEqual(canvas.coords("time"), stamp)
+            self.assertEqual(canvas.itemcget("countdown", "text"), "0")
+            self.assertEqual(canvas.itemcget("unit", "text"), "秒")
+
+    def test_zero_seconds_persists_until_a_retry_starts(self):
+        app = self.app
+        canvas = app.q_tree.body
+        now = time.time()
+        task = gui.ScheduledTask("1", "test", self.threads[0], "message", now, 1, 5)
+        app.tasks["1"] = task
+        self.language("en")
+        for status, delay, elapsed, expected in (
+                ("sending", 0, 0, "0"), ("retrying", 5, 1, "4"),
+                ("retrying", 5, 5, "0"), ("sending", 5, 6, "0"),
+                ("failed", 5, 300, "0")):
+            task.status = status
+            task.target_ts = now + delay
+            with patch.object(gui.time, "time", return_value=now+elapsed):
+                app._render_queue()
+            self.assertEqual(canvas.itemcget("countdown", "text"), expected)
+            self.assertEqual(canvas.itemcget("unit", "text"), "s")
+            self.assertEqual(canvas.itemcget("countdown", "fill") == app.q_tree.urgent,
+                             expected != "0")
+
+    def test_countdown_digits_change_without_shifting_units(self):
+        app = self.app
+        canvas = app.q_tree.body
+        now = int(time.time())
+        task = gui.ScheduledTask("1", "test", self.threads[0], "message", now+600, 1, 5)
+        app.tasks["1"] = task
+        with patch.object(gui.time, "time", return_value=now):
+            app._render_queue()
+        positions = [canvas.coords(i) for i in canvas.find_withtag("unit")]
+        self.assertEqual(canvas.itemcget("countdown", "text"), "10")
+        with patch.object(gui.time, "time", return_value=now+1):
+            app._render_queue()
+        self.assertEqual(canvas.itemcget("countdown", "text"), "9")
+        self.assertEqual([canvas.coords(i) for i in canvas.find_withtag("unit")], positions)
+
+    def test_copy_shortcut_keeps_full_message_and_restores_status(self):
+        app = self.app
+        text = "First line\n" + "完整消息" * 100
+        task = gui.ScheduledTask("7", "test", self.threads[0], text, time.time()+3600, 1, 5)
+        app.tasks["7"] = task
+        app._render_queue()
+        before = app.counts.cget("text")
+        app.q_tree.select("7")
+        with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
+            app.q_tree.body.event_generate("<<Copy>>")
+            copy.assert_called_once_with(text)
+        self.assertEqual(app.counts.cget("text"), app.t("copied", "7"))
+        self.language("en")
+        self.assertEqual(app.counts.cget("text"), app.t("copied", "7"))
+        with patch.object(gui.time, "monotonic", return_value=time.monotonic()+3):
+            self.language("zh")
+            self.assertEqual(app.counts.cget("text"), before)
+        self.assertEqual(list(app.tasks), ["7"])
+
     def test_tick_reuses_cells_and_queries_only_visible_sessions(self):
         app = self.app
         table = app.q_tree
@@ -543,19 +919,23 @@ class UITests(unittest.TestCase):
         now = time.time()
         for i in range(100):
             thread = self.threads[0 if i < 50 else 1]
-            app.tasks[str(i)] = gui.ScheduledTask(str(i), "test", thread, "text", now+120+i, 1, 5)
-        app._render_queue()
-        self.root.update()
+            app.tasks[str(i)] = gui.ScheduledTask(str(i), "test", thread, "text", now+150, 1, 5)
+        with patch.object(gui.time, "time", return_value=now):
+            app._render_queue()
+            self.root.update()
         items = canvas.find_all()
-        clocks = set(canvas.find_withtag("countdown"))
-        self.assertTrue(clocks)
+        seconds = {item for item in canvas.find_withtag("countdown")
+                   if canvas.itemcget(item, "text") == "30"}
+        self.assertTrue(seconds)
+        self.assertEqual(len(seconds), len(canvas.find_withtag("time")))
         with patch.object(gui, "is_thread_locked", return_value=False) as check, \
              patch.object(canvas, "itemconfigure", wraps=canvas.itemconfigure) as change:
             with patch.object(gui.time, "time", return_value=now+3):
                 app._render_queue()
             check.assert_called_once_with("alpha")
             self.assertEqual(canvas.find_all(), items)
-            self.assertEqual({call.args[0] for call in change.call_args_list}, clocks)
+            self.assertEqual({call.args[0] for call in change.call_args_list}, seconds)
+            self.assertTrue(all(canvas.itemcget(item, "text") == "27" for item in seconds))
             table._move("End", 1)
             self.assertEqual(check.call_args.args, ("beta",))
             self.assertIn("beta", [canvas.itemcget(item, "text") for item in canvas.find_withtag("session")])

@@ -6,11 +6,11 @@
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-### [v1.4.0 · 更快启动与队列优化 / Faster startup and queue updates](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.4.0)
+### [v1.5.0 · 经典桌面界面 / Classic desktop interface](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.5.0)
 
-所有等待和重试任务共用一个计时线程。队列只更新可见行中有变化的内容，多个任务指向同一会话时，每轮只检查一次会话占用状态。
+队列把剩余时间和发送时刻放在同一列，最后一分钟用橙色提醒。选中任务即可从工具栏编辑、复制或取消。添加和编辑任务时，左侧选会话，右侧设置时间、消息和重试选项。选择「额度重置后」可查看剩余额度。
 
-Waiting tasks and retries share one timer thread. The queue updates only the visible fields that change and checks each visible session lock once per refresh.
+The queue shows the countdown above the local send time and highlights the last minute in orange. Select a task to edit, duplicate or cancel it from the toolbar. In the task editor, choose a session on the left and set the time, message and retries on the right. Select **After reset** to see your remaining quota.
 
 ### 下载最新版 / Download the latest release
 
@@ -38,14 +38,18 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 
 ![中文版任务队列示例](docs/main-zh.png)
 
-队列按发送时间排列，已结束的任务排在最后。大号数字显示剩余时间，最后一分钟变为橙色。会话名下方是消息预览。
+队列按发送时间排列，已结束的任务排在最后。时间列上行按天、时、分、秒倒计时，最后一分钟变为橙色。计时结束后保留 **0 秒**，等待重试时重新倒计时。下行只显示本地发送时刻，例如 `14:30:00`。跨天任务可在编辑窗口核对日期。会话名下方是消息预览。
 
-1. 点击**添加任务**（Ctrl+N），选择账号和会话。可按标题、目录或会话 ID 搜索。
-2. 设置**发送时间**，填写**发送内容**。默认等额度重置后再发送“继续”。
-3. 核对会话和消息。定时任务点击**加入队列**。如果选择了**立即发送**，点击**确认发送**。
-4. 要修改任务，右键选择**编辑任务**，也可以双击或选中后按 **F2** 或 **Enter**。
+**状态**列用图标和短文字标示任务进度。沙漏表示等待，信封表示发送，回转箭头表示等待重试，铅笔表示编辑，绿勾和红叉分别表示完成和失败。会话被占用时，同一格下方会出现黄色警告三角和“会话被占用”。解除占用后，警告自动消失。提醒不会暂停定时发送。
+
+1. 点击**添加任务**（Ctrl+N，Mac 上用 ⌘N），在左侧选择账号和会话。可按标题、目录或会话 ID 搜索。
+2. 在右侧设置**发送时间**，填写**发送内容**。默认等额度重置后再发送“继续”。
+3. 对照右上角的本地时间和底部的预计发送时间，核对会话和消息。定时任务点击**加入队列**。如果选择了**立即发送**，点击**确认发送**。
+4. 选中任务后，从工具栏或右键菜单选择**编辑任务**。也可以双击任务，或按 **F2** 或 **Enter**。
 
 ![添加任务示例](docs/add-zh.png)
+
+「额度重置后」根据本地 Codex 记录显示剩余百分比。例如，记录中已用 80% 时，界面显示「剩余 20%」。如果记录只有重置时间，界面会提示「剩余额度未知」，仍然可以按重置时间排队。
 
 编辑时会暂停该任务的发送，并显示原定发送时刻。只改消息不会重启倒计时。保存后沿用原任务编号，取消编辑会恢复原计划。如果原定时间已过，程序会先询问是否立即发送原消息。
 
@@ -55,8 +59,8 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 
 | 操作 | 用法 |
 | --- | --- |
-| 复制任务 | 右键选择**复制任务**，或按 Ctrl+D（Mac 上用 ⌘D）。副本会带入原会话、时间、消息和设置，确认后分配新编号。原任务照常执行。 |
-| 复制发送内容 | 将完整消息复制到剪贴板，不创建任务。 |
+| 复制任务 | 从工具栏或右键菜单选择**复制任务**，或按 Ctrl+D（Mac 上用 ⌘D）。副本会带入原会话、时间、消息和设置，确认后分配新编号。原任务照常执行。 |
+| 复制发送内容 | 选中任务后按 Ctrl+C（Mac 上用 ⌘C），或右键选择**复制发送内容**。即使预览被截短，也会复制完整消息，底栏会短暂显示任务编号。 |
 | 取消任务 | 通过右键、工具栏或 Delete 键取消等待或重试中的任务。取消后立即移除，不保留队列记录。 |
 | 移出队列 | 右键已完成或失败的任务可单独移除。有两条以上已结束记录时，菜单还会显示**清理全部已结束任务**和数量。 |
 | 调整列宽 | 拖动表头分隔线。程序退出时保存列宽比例，双击任意分隔线可恢复默认列宽。 |
@@ -75,10 +79,10 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 ## 核心功能
 
 - **睡眠值守 · 自动续跑**：读取 `rate_limits` 中的 `resets_at` 时间戳，自动加上缓冲秒数（默认 30s），到点自动调用 `codex exec resume` 续发提示词。
-- **多任务队列与实时倒计时**：支持同时排期多个会话，1 秒级刷新倒计时、任务状态和会话锁状态；支持立即发送、取消选中任务、清理已完成任务。
+- **多任务队列与实时倒计时**支持同时排期多个会话，每秒刷新倒计时、任务状态和占用警告。可立即发送、取消选中任务或清理已完成任务。
 - **精准会话检测**：支持「仅检测选中会话的重置时间」，避免多账号同 `plan_type` 下 `rate_limits` 串台。
 - **过期时间预警 & 快捷按钮**：重置时间已过时会标红并暂停排队。倒计时提供「1 分钟」「5 小时」快捷按钮。
-- **线程占用检测与防冲突提醒**：跨平台检测 `~/.codex/thread-writer-locks/<thread_id>.lock`（Windows 使用 `msvcrt.locking`，Linux/macOS 使用 `fcntl.flock`），实时显示 `空闲` / `占用中`；如果会话正在桌面端打开，避免盲目重发导致 `thread-store conflict`。
+- **会话占用检测**通过 `~/.codex/thread-writer-locks/<thread_id>.lock` 判断写入锁状态（Windows 使用 `msvcrt.locking`，Linux/macOS 使用 `fcntl.flock`）。添加任务时可以查看会话是否空闲，队列只在占用时提醒。
 - **自动重试**：可配置缓冲秒数、最大重试次数（默认 1）与重试间隔（默认 20s）；遇到 `already has an active writer` 等锁冲突时跳过无效重试。
 - **实时搜索过滤**：按标题、会话 ID、`cwd` 快速检索最近 150 个非归档会话（只读模式访问 SQLite，不干扰 Codex 正常写入）。
 - **跨平台 & 无 `cc-switch` 也能用**：支持 Windows / Linux / macOS；优先读取 `~/.cc-switch/codex_oauth_auth.json`，不存在时自动回退到 `~/.codex/auth.json`。
@@ -109,7 +113,7 @@ python codex_auto_resume_gui.py
 
 - Windows 程序未做代码签名，macOS 应用使用临时签名，未经 Apple 公证。首次启动时系统可能提示风险。
 
-- **关闭桌面端对应会话窗口**：如果某个会话正在 ChatGPT/Codex 桌面端打开，会持有专属写入锁，导致 `codex exec resume` 报错 `thread-store conflict: thread <id> already has an active writer`。离开电脑前记得关掉对应会话窗口（工具内状态会显示为 `空闲`）。
+- **发送前检查占用警告**。如果目标会话被桌面端占用，请在发送前关闭对应的会话窗口，确认队列里的黄色警告三角消失，避免写入冲突。
 - **防止电脑休眠**：确保夜间电脑不会进入深度睡眠（Windows 电源选项 / macOS `caffeinate` / Linux 电源管理）。
 
 ## 打包为独立可执行文件（可选）
