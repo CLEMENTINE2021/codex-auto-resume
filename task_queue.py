@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import time
 import tkinter as tk
 from tkinter import font, ttk
 
@@ -36,6 +37,10 @@ class TaskQueue(ttk.Frame):
         self.menu.add_command(command=app.copy_selected_message)
         self.menu.add_separator()
         self.rows = []
+        self._locks = {}
+        self._layout = None
+        self._items = []
+        self._scroll_state = None
         self.selected = None
         self.offset = 0
         self.row_height = p(59)
@@ -160,10 +165,9 @@ class TaskQueue(ttk.Frame):
         self._draw()
 
     def update_rows(self, rows):
-        if self.rows == rows:
-            return
         self.rows = rows
-        if not any(row.task_id == self.selected for row in rows):
+        self._locks.clear()
+        if self.selected and not any(row.task_id == self.selected for row in rows):
             self.selected = None
         self._draw()
 
@@ -250,39 +254,68 @@ class TaskQueue(ttk.Frame):
         w, h = c.winfo_width(), c.winfo_height()
         if w <= 1:
             return
-        c.delete("all")
         n, page = len(self.rows), self._page()
         self.offset = max(0, min(self.offset, n-page))
-        self.scroll.set(self.offset / max(1, n), min(1, (self.offset + page) / max(1, n)))
+        scroll = self.offset, n, page
+        if scroll != self._scroll_state:
+            self.scroll.set(self.offset / max(1, n), min(1, (self.offset + page) / max(1, n)))
+            self._scroll_state = scroll
+
+        visible = self.rows[self.offset:self.offset + page + 1]
+        layout = w, h, tuple(self.widths), len(visible), min(h, n*self.row_height), self.empty
+        rebuild = layout != self._layout
+        if rebuild:
+            c.delete("all")
+            self._items.clear()
+            self._layout = layout
         if not n:
-            c.create_text(w//2, min(h//2, p(62)), text=self.empty, font=self.small, fill="#555")
+            if rebuild:
+                c.create_text(w//2, min(h//2, p(62)), text=self.empty, font=self.small, fill="#555")
             return
+
+        # Canvas slots stay put when scrolling, selecting, or ticking. Only send
+        # changed attributes to Tk, so a normal tick touches the countdowns alone.
+        slots = iter(self._items)
+
+        def paint(create, *coords, **options):
+            if rebuild:
+                self._items.append((create(*coords, **options), options))
+            else:
+                item, previous = next(slots)
+                if options != previous:
+                    changes = {k: v for k, v in options.items() if v != previous[k]}
+                    c.itemconfigure(item, **changes)
+                    previous.update(changes)
+
         x = [0]
         for width in self.widths:
             x.append(x[-1] + width)
-        for i, row in enumerate(self.rows[self.offset:self.offset + page + 1]):
+        now = time.time()
+        for i, task in enumerate(visible):
+            row = self.app.queue_row(task, now, self._locks)
             y = i * self.row_height
             selected = row.task_id == self.selected
             bg = "#cde3fc" if selected else ("#f3f5f7" if (self.offset + i) % 2 else "white")
             ink = "#101820" if row.active else "#636970"
             muted = "#45515e" if selected else "#60686f"
             clock_color = "#a44300" if row.urgent else "#123b6a"
-            c.create_rectangle(0, y, w, y+self.row_height, fill=bg, outline="")
+            paint(c.create_rectangle, 0, y, w, y+self.row_height, fill=bg, outline="")
             center = y + self.row_height // 2
-            c.create_text(x[1]//2, center, text=row.task_id, font=self.small, fill=muted)
-            c.create_text((x[1]+x[2])//2, center, text=row.countdown,
-                          font=self.clock if row.active else self.small,
-                          fill=clock_color if row.active else muted)
+            paint(c.create_text, x[1]//2, center, text=row.task_id, font=self.small, fill=muted)
+            paint(c.create_text, (x[1]+x[2])//2, center, text=row.countdown, tags="countdown",
+                  font=self.clock if row.active else self.small,
+                  fill=clock_color if row.active else muted)
             for col, main, detail, name in (
                     (2, row.session, row.message, "title"),
                     (3, row.scheduled, row.account, "small"),
                     (4, row.status, row.lock, "bold")):
                 width = x[col+1] - x[col] - p(16)
                 left = x[col] + p(8)
-                c.create_text(left, center - p(11), anchor="w", text=self.fit(name, main, width),
-                              font=getattr(self, name), fill="#a1271a" if col == 4 and row.warning else ink)
-                c.create_text(left, center + p(12), anchor="w", text=self.fit("small", detail, width),
-                              font=self.small, fill=muted)
-            c.create_line(0, y+self.row_height-1, w, y+self.row_height-1, fill="#d8dde1")
+                paint(c.create_text, left, center - p(11), anchor="w", text=self.fit(name, main, width),
+                      tags=("session", "time", "status")[col-2],
+                      font=getattr(self, name), fill="#a1271a" if col == 4 and row.warning else ink)
+                paint(c.create_text, left, center + p(12), anchor="w", text=self.fit("small", detail, width),
+                      font=self.small, fill=muted)
+            paint(c.create_line, 0, y+self.row_height-1, w, y+self.row_height-1, fill="#d8dde1")
         for pos in x[1:-1]:
-            c.create_line(pos, 0, pos, min(h, n*self.row_height), fill="#d8dde1")
+            paint(c.create_line, pos, 0, pos, min(h, n*self.row_height), fill="#d8dde1")

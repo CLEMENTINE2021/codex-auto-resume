@@ -20,6 +20,7 @@ from functools import lru_cache
 from tkinter import font, messagebox, ttk
 
 from i18n import system_language, translate
+from scheduler import ScheduledTask, TaskScheduler
 from task_queue import QueueRow, TaskQueue
 
 if os.name == "nt":
@@ -403,64 +404,6 @@ def find_codex_executable() -> str | None:
     return shutil.which("codex")
 
 
-class ScheduledTask:
-    def __init__(self, task_id: str, account_email: str, thread: dict, text: str, target_ts: int, max_retries: int, retry_delay: int, *,
-                 account_key=None, only_selected=False, buffer_seconds=30):
-        self.task_id = task_id
-        self.account_email = account_email
-        self.account_key = account_key
-        self.only_selected = only_selected
-        self.buffer_seconds = buffer_seconds
-        self.thread = thread
-        self.text = text
-        self.summary = " ".join(text[:256].splitlines())
-        self.target_ts = target_ts
-        self.max_retries = max_retries
-        self.retry_delay = retry_delay
-        self.status = "waiting"
-        self.condition = threading.Condition()
-        self.editing = False
-        self.stopped = False
-        self.state_key = f"{account_email}:{thread['id']}:{int(target_ts)}"
-
-    def start_edit(self):
-        # Claim the task under the same lock as the worker's transition to sending.
-        with self.condition:
-            if self.status == "sending" or self.editing:
-                return False
-            self.editing = True
-            return True
-
-    def finish_edit(self, replace=False):
-        with self.condition:
-            if replace:
-                self.stopped = True
-            self.editing = False
-            self.condition.notify_all()
-
-    def stop(self, *, pending_only=False):
-        with self.condition:
-            # A worker may have started sending since the menu was opened.
-            if pending_only and (self.status not in ("waiting", "retrying") or self.editing):
-                return False
-            self.stopped = True
-            self.condition.notify_all()
-            return True
-
-    def wait_to_send(self):
-        with self.condition:
-            while not self.stopped:
-                remaining = self.target_ts - time.time()
-                if self.editing:
-                    self.condition.wait()
-                elif remaining > 0:
-                    self.condition.wait(min(1, remaining))
-                else:
-                    self.status = "sending"
-                    return True
-            return False
-
-
 MUTED = "#555555"
 PRIMARY, GREEN, RED = "#123b6a", "#176533", "#ae2215"
 FINAL = {"done", "failed"}
@@ -511,6 +454,7 @@ class CodexAutoResumeApp:
             self.preference = "auto"
         self.lang = self.system_lang if self.preference == "auto" else self.preference
         self.tasks = {}
+        self.scheduler = TaskScheduler(lambda task: self._run_task_worker(task))
         self.task_counter = 0
         self.events = queue.SimpleQueue()
         self.pending_jobs = 0
@@ -800,7 +744,7 @@ class CodexAutoResumeApp:
         if self.dialog:
             self.dialog.lift()
             return
-        if task and not duplicate and not task.start_edit():
+        if task and not duplicate and not self.scheduler.start_edit(task):
             return
         self.source_task = task
         self.editing_task = None if duplicate else task
@@ -923,7 +867,7 @@ class CodexAutoResumeApp:
                 if not saved and not task.stopped and task.status not in FINAL and task.target_ts <= time.time():
                     if not messagebox.askyesno(self.t("edit"), self.t("overdue"), parent=self.dialog):
                         return
-                task.finish_edit(replace=saved)
+                self.scheduler.finish_edit(task, replace=saved)
                 self.editing_task = None
             if not saved or task:
                 self.last_account, self.last_thread = self.saved_selection
@@ -1135,7 +1079,7 @@ class CodexAutoResumeApp:
         self._close_dialog(saved=True)
         self.q_tree.select(tid)
         self.q_tree.body.focus_set()
-        threading.Thread(target=self._run_task_worker, args=(task,), daemon=True).start()
+        self.scheduler.submit(task)
 
     def _selected_task(self):
         return self.tasks.get(self.q_tree.selected)
@@ -1146,7 +1090,7 @@ class CodexAutoResumeApp:
 
     def cancel_selected_task(self):
         task = self._selected_task()
-        if task and not self.dialog and task.stop(pending_only=True):
+        if task and not self.dialog and self.scheduler.cancel(task):
             del self.tasks[task.task_id]
             self._render_queue()
 
@@ -1173,31 +1117,36 @@ class CodexAutoResumeApp:
     def _queue_buttons(self):
         self.cancel_btn.configure(state="normal" if self.can_cancel_selected() else "disabled")
 
+    def queue_row(self, task, now, locks):
+        """Format visible tasks only. Check each visible session just once per refresh."""
+        status = task.status
+        active = status not in FINAL
+        waiting = status in ("waiting", "retrying")
+        seconds = task.target_ts - now
+        session_id = task.thread["id"]
+        if active and session_id not in locks:
+            locks[session_id] = is_thread_locked(session_id)
+        busy = active and locks[session_id]
+        return QueueRow(
+            task_id=task.task_id,
+            countdown=duration(seconds) if waiting else "—",
+            session=task.thread["title"] or session_id,
+            message=task.summary,
+            scheduled=fmt_ts(task.target_ts),
+            account=task.account_email,
+            status=self.t("editing" if task.editing and active else status),
+            lock=self.t("busy" if busy else "free") if active else "",
+            active=active, urgent=waiting and seconds <= 60,
+            warning=busy or status == "failed",
+        )
+
     def _render_queue(self):
-        now = time.time()
-        rows = []
-        active_count = 0
-        for task in sorted(self.tasks.values(), key=lambda t: (t.status in FINAL, t.target_ts)):
-            status = task.status
-            active = status not in FINAL
-            active_count += int(active)
-            waiting = status in ("waiting", "retrying")
-            seconds = task.target_ts - now
-            busy = active and is_thread_locked(task.thread["id"])
-            rows.append(QueueRow(
-                task_id=task.task_id,
-                countdown=duration(seconds) if waiting else "—",
-                session=task.thread["title"] or task.thread["id"],
-                message=task.summary,
-                scheduled=fmt_ts(task.target_ts),
-                account=task.account_email,
-                status=self.t("editing" if task.editing and active else status),
-                lock=self.t("busy" if busy else "free") if active else "",
-                active=active, urgent=waiting and seconds <= 60,
-                warning=busy or status == "failed",
-            ))
+        rows = sorted(self.tasks.values(), key=lambda t: (t.status in FINAL, t.target_ts))
+        active = sum(t.status not in FINAL for t in rows)
         self.q_tree.update_rows(rows)
-        self.counts.configure(text=self.t("counts", active_count, len(rows)-active_count, len(rows)))
+        counts = self.t("counts", active, len(rows)-active, len(rows))
+        if self.counts.cget("text") != counts:
+            self.counts.configure(text=counts)
         self._queue_buttons()
 
     def _tick(self):
@@ -1287,46 +1236,42 @@ class CodexAutoResumeApp:
             task.status = status
             send_desktop_notification(self.t("app") + " · " + self.t(status), self.t(key, *args))
 
-        for attempt in range(1, task.max_retries + 2):
-            if not task.wait_to_send():
+        codex = find_codex_executable()
+        if not codex:
+            finish("failed", "cli_lost", tid)
+            return
+        try:
+            result = subprocess.run(
+                [codex, "exec", "resume", thread["id"], task.text],
+                env=system_tool_env(),
+                cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            )
+        except OSError:
+            result = None
+        if result is not None:
+            if result.returncode == 0:
+                finish("done", "sent", tid, short_id)
+                # A history write failure must never resend a successful message.
+                try:
+                    with STATE_LOCK:
+                        state = load_run_state()
+                        state[task.state_key] = int(time.time())
+                        save_run_state(state)
+                except (OSError, TypeError) as exc:
+                    send_desktop_notification(self.t("app"), self.t("state_error", str(exc)))
                 return
-            codex = find_codex_executable()
-            if not codex:
-                finish("failed", "cli_lost", tid)
+            error = result.stderr.strip()
+            if "already has an active writer" in error or "thread-store conflict" in error:
+                finish("failed", "conflict", short_id)
                 return
-            try:
-                result = subprocess.run(
-                    [codex, "exec", "resume", thread["id"], task.text],
-                    env=system_tool_env(),
-                    cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                )
-            except OSError:
-                result = None
-            if result is not None:
-                if result.returncode == 0:
-                    finish("done", "sent", tid, short_id)
-                    # A history write failure must never resend a successful message.
-                    try:
-                        with STATE_LOCK:
-                            state = load_run_state()
-                            state[task.state_key] = int(time.time())
-                            save_run_state(state)
-                    except (OSError, TypeError) as exc:
-                        send_desktop_notification(self.t("app"), self.t("state_error", str(exc)))
-                    return
-                error = result.stderr.strip()
-                if "already has an active writer" in error or "thread-store conflict" in error:
-                    finish("failed", "conflict", short_id)
-                    return
-            if attempt <= task.max_retries:
-                with task.condition:
-                    task.target_ts = time.time() + task.retry_delay
-                    task.status = "retrying"
-        if not task.stopped:
+        if task.attempts <= task.max_retries:
+            self.scheduler.retry(task)
+        else:
             finish("failed", "exhausted", tid, task.max_retries + 1)
 
     def _on_close(self):
+        self.scheduler.close()
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         self.root.after_cancel(self.tick_id)
@@ -1336,8 +1281,6 @@ class CodexAutoResumeApp:
             geometry=self.root.geometry(),
         )
         save_config(self.cfg)
-        for task in self.tasks.values():
-            task.stop()
         self.root.destroy()
 
 

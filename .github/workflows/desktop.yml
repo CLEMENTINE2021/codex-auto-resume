@@ -51,13 +51,21 @@ jobs:
           python -m PyInstaller --clean --onefile --windowed --noupx --name codex-auto-resume codex_auto_resume_gui.py
           mkdir release
           cp dist/codex-auto-resume release/
-          file release/codex-auto-resume
-          rc=0
-          xvfb-run -a timeout 10s release/codex-auto-resume >startup.log 2>&1 || rc=$?
-          cat startup.log
-          test "$rc" = 124
-          if grep -Ei 'Traceback|Failed to execute script' startup.log; then exit 1; fi
-          sha256sum release/codex-auto-resume
+          python -m PyInstaller --clean --onedir --windowed --noupx --distpath fast --name codex-auto-resume codex_auto_resume_gui.py
+          folder="codex-auto-resume-linux-$ARCH"
+          mv fast/codex-auto-resume "fast/$folder"
+          tar -czf "release/$folder.tar.gz" -C fast "$folder"
+          mkdir test
+          tar -xzf "release/codex-auto-resume-linux-$ARCH.tar.gz" -C test
+          for exe in release/codex-auto-resume "test/$folder/codex-auto-resume"; do
+            file "$exe"
+            rc=0
+            xvfb-run -a timeout 8s "$exe" >startup.log 2>&1 || rc=$?
+            cat startup.log
+            test "$rc" = 124
+            if grep -Ei 'Traceback|Failed to execute script' startup.log; then exit 1; fi
+          done
+          sha256sum release/*
       - name: Build and test Windows GUI
         if: runner.os == 'Windows'
         shell: pwsh
@@ -67,17 +75,28 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -Type Directory release
           Move-Item "dist/$name.exe" release/
-          $p = Start-Process "release/$name.exe" -PassThru
-          try {
-            foreach ($i in 1..45) {
-              Start-Sleep 1
-              $gui = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "Codex*" -or $_.MainWindowTitle -like "*Codex CLI*" }
-              if ($gui) { Write-Host $gui.MainWindowTitle; break }
-              if ($p.HasExited) { throw 'Early exit' }
+          python -m PyInstaller --clean --onedir --windowed --noupx --distpath fast --name $name codex_auto_resume_gui.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m zipfile -c "release/$name.zip" "fast/$name"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m zipfile -e "release/$name.zip" test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($exe in @("release/$name.exe", "test/$name/$name.exe")) {
+            $p = Start-Process $exe -PassThru
+            try {
+              foreach ($i in 1..45) {
+                Start-Sleep 1
+                $gui = Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "Codex*" -or $_.MainWindowTitle -like "*Codex CLI*" }
+                if ($gui) { Write-Host $gui.MainWindowTitle; break }
+                if ($p.HasExited) { throw "Early exit from $exe" }
+              }
+              if (!$gui) { throw "Window missing for $exe" }
+            } finally {
+              Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              $p.WaitForExit(5000) | Out-Null
             }
-            if (!$gui) { Get-Process -Name $name | Format-List MainWindowTitle; throw 'Window missing' }
-          } finally { Get-Process -Name $name -ErrorAction SilentlyContinue | Stop-Process -Force }
-          Get-FileHash release/*.exe
+          }
+          Get-ChildItem release -File | Get-FileHash | ForEach-Object { "$($_.Hash) $($_.Path)" }
       - name: Build and test macOS app
         if: runner.os == 'macOS'
         shell: bash
@@ -127,6 +146,7 @@ jobs:
           chmod +x codex-auto-resume
           file codex-auto-resume*
           for archive in *.zip; do unzip -tq "$archive"; done
-          test "$(ls -1 | wc -l)" -eq 5
+          tar -tzf codex-auto-resume-linux-x64.tar.gz > /dev/null
+          test "$(ls -1 | wc -l)" -eq 8
           sha256sum codex-auto-resume*
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Codex Auto Resume $GITHUB_REF_NAME" --notes "Desktop builds" codex-auto-resume*

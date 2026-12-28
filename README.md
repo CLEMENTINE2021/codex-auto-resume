@@ -6,23 +6,27 @@
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-### [v1.3.1 · 立即发送与队列操作 / Send now and queue controls](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.1)
+### [v1.4.0 · 更快启动与队列优化 / Faster startup and queue updates](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.4.0)
 
-在添加或编辑任务时，选择 **设置发送时间 → 立即发送**，核对会话和消息后点击 **确认发送**。仅切换选项不会发送消息。
+所有等待和重试任务共用一个计时线程。队列只更新可见行中有变化的内容，多个任务指向同一会话时，每轮只检查一次会话占用状态。
 
-In **Add task** or **Edit task**, choose **Send now** under **Send time**. Check the session and message, then click **Confirm send**. Selecting the option alone never sends a message.
-
-右键可复制任务、复制发送内容或取消任务。取消后任务立即从队列移除。拖动表头分隔线可调整列宽，双击分隔线恢复默认布局。
-
-Right-click to duplicate a task, copy its message or cancel it. Cancelled tasks disappear immediately. Drag a column divider to resize, or double-click it to restore the default layout.
+Waiting tasks and retries share one timer thread. The queue updates only the visible fields that change and checks each visible session lock once per refresh.
 
 ### 下载最新版 / Download the latest release
 
-| 系统 / OS | 下载 / Download | 启动 / Launch |
+| 系统 / System | 解压版 / Extract once | 单文件 / Single file |
 | --- | --- | --- |
-| **Windows** | [Intel / AMD x64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.exe) · [ARM64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.exe) | 双击运行 / Run the EXE |
-| **macOS** | [Apple 芯片 / Apple silicon](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-arm64.zip) · [Intel](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-x64.zip) | 解压后打开 / Unzip and open the app |
-| **Linux** | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume) | `chmod +x codex-auto-resume && ./codex-auto-resume` |
+| **Windows** | [x64 ZIP](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.zip) · [ARM64 ZIP](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.zip) | [x64 EXE](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-x64.exe) · [ARM64 EXE](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-windows-arm64.exe) |
+| **macOS** | [Apple silicon](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-arm64.zip) · [Intel](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-macos-x64.zip) | — |
+| **Linux** | [x86_64 TAR.GZ](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume-linux-x64.tar.gz) | [x86_64](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest/download/codex-auto-resume) |
+
+**经常使用建议选解压版**。完整解压一次，以后直接打开文件夹中的程序。Windows 运行 EXE，macOS 打开应用，Linux 运行 `./codex-auto-resume-linux-x64/codex-auto-resume`。请保留同目录的 `_internal` 文件夹。
+
+需要携带单个文件时可选单文件版。Linux 首次运行前执行 `chmod +x codex-auto-resume`。
+
+**For frequent use, choose the archive.** Extract the entire folder once. Start the EXE on Windows, open the app on macOS, or run `./codex-auto-resume-linux-x64/codex-auto-resume` on Linux. Keep the adjacent `_internal` folder in place.
+
+For a single portable download, choose the standalone EXE or Linux binary. On Linux, run `chmod +x codex-auto-resume` before the first launch.
 
 三个平台均提供独立可执行程序，无需另装 Python。发送消息前请安装并登录 Codex CLI，确保程序能在 `PATH` 中找到 `codex`。
 

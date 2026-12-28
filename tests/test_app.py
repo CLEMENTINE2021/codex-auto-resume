@@ -84,6 +84,7 @@ class SchedulingTests(unittest.TestCase):
         app = object.__new__(gui.CodexAutoResumeApp)
         app.lang = "en"
         task = gui.ScheduledTask("1", "test", {"id": "test", "cwd": "."}, "hello", 0, 0, 0)
+        task.attempts = 1
         with patch.object(sys, "platform", "linux"), patch.object(sys, "frozen", True, create=True), \
              patch.dict(os.environ, {"LD_LIBRARY_PATH": "/bundle:/original", "LD_LIBRARY_PATH_ORIG": "/original"}), \
              patch.object(gui, "find_codex_executable", return_value="codex"), \
@@ -98,22 +99,6 @@ class SchedulingTests(unittest.TestCase):
             self.assertNotIn("LD_LIBRARY_PATH", gui.system_tool_env())
             sys.frozen = False
             self.assertIsNone(gui.system_tool_env())
-
-    def test_edit_blocks_dispatch_and_never_sends_replaced_task(self):
-        for replace in (True, False):
-            task = gui.ScheduledTask("1", "test", {"id": "test"}, "old", 0, 1, 20)
-            self.assertTrue(task.start_edit())
-            result = []
-            worker = threading.Thread(target=lambda: result.append(task.wait_to_send()), daemon=True)
-            worker.start()
-            worker.join(.03)
-            self.assertTrue(worker.is_alive())
-            task.finish_edit(replace=replace)
-            worker.join(2)
-            self.assertEqual(result, [not replace])
-            if not replace:
-                self.assertFalse(task.start_edit())
-
 
 @unittest.skipIf(sys.platform.startswith("linux") and not os.getenv("DISPLAY"), "Run with xvfb-run")
 class UITests(unittest.TestCase):
@@ -190,7 +175,7 @@ class UITests(unittest.TestCase):
         self.assertEqual(app.tasks["1"].thread["id"], "beta")
         self.assertEqual(app.tasks["1"].text, "Continue testing")
         self.assertIsNone(app.dialog)
-        self.assertEqual(app.q_tree.rows[0].status, "等待中")
+        self.assertEqual(app.q_tree.body.itemcget("status", "text"), "等待中")
         app._new_task()
         self.assertEqual(app.message.get("1.0", "end-1c"), "Continue testing")
         app._close_dialog()
@@ -395,7 +380,7 @@ class UITests(unittest.TestCase):
         self.assertFalse(task.stopped or task.editing)
         self.assertEqual(task.text, "继续beta")
         self.assertEqual(app.cfg["retry_delay_seconds"], 45)
-        task.stop()
+        app.scheduler.cancel(task)
         task.status = "failed"
         app._render_queue()
         app.edit_selected_task()
@@ -418,13 +403,12 @@ class UITests(unittest.TestCase):
             app.add_btn.invoke()
             warn.assert_called_once()
         self.assertTrue(task.editing)
-        with task.condition:
-            task.target_ts = 0
+        task.target_ts = 0
         with patch.object(gui.messagebox, "askyesno", return_value=False) as ask:
             app._close_dialog()
             ask.assert_called_once()
         self.assertTrue(task.editing)
-        task.stop()
+        app.scheduler.finish_edit(task, replace=True)
         app._close_dialog()
         task.status = "sending"
         app.edit_selected_task()
@@ -450,9 +434,7 @@ class UITests(unittest.TestCase):
              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
             original = self.add_timer("alpha")
             app.edit_selected_task()
-            with original.condition:
-                original.target_ts = time.time() - 1
-                original.condition.notify_all()
+            original.target_ts = time.time() - 1
             self.wait_until(lambda: app._selected_thread())
             run.assert_not_called()
             app.mode.set("timer")
@@ -510,7 +492,7 @@ class UITests(unittest.TestCase):
         self.assertNotIn(original.task_id, app.tasks)
         self.assertEqual([row.task_id for row in table.rows], ["2"])
         self.assertEqual(app.tasks["2"].status, "waiting")
-        app.tasks["2"].stop()
+        app.scheduler.cancel(app.tasks["2"])
         app.tasks["2"].status = "done"
         app._render_queue()
         popup()
@@ -553,6 +535,30 @@ class UITests(unittest.TestCase):
         self.assertFalse(app.tasks)
         self.assertFalse(app.q_tree.rows)
         self.assertEqual(app.finished_ids(), [])
+
+    def test_tick_reuses_cells_and_queries_only_visible_sessions(self):
+        app = self.app
+        table = app.q_tree
+        canvas = table.body
+        now = time.time()
+        for i in range(100):
+            thread = self.threads[0 if i < 50 else 1]
+            app.tasks[str(i)] = gui.ScheduledTask(str(i), "test", thread, "text", now+120+i, 1, 5)
+        app._render_queue()
+        self.root.update()
+        items = canvas.find_all()
+        clocks = set(canvas.find_withtag("countdown"))
+        self.assertTrue(clocks)
+        with patch.object(gui, "is_thread_locked", return_value=False) as check, \
+             patch.object(canvas, "itemconfigure", wraps=canvas.itemconfigure) as change:
+            with patch.object(gui.time, "time", return_value=now+3):
+                app._render_queue()
+            check.assert_called_once_with("alpha")
+            self.assertEqual(canvas.find_all(), items)
+            self.assertEqual({call.args[0] for call in change.call_args_list}, clocks)
+            table._move("End", 1)
+            self.assertEqual(check.call_args.args, ("beta",))
+            self.assertIn("beta", [canvas.itemcget(item, "text") for item in canvas.find_withtag("session")])
 
     def test_column_drag_persists_resizes_and_resets(self):
         table = self.app.q_tree
