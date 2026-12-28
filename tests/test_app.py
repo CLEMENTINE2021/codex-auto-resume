@@ -446,7 +446,8 @@ class UITests(unittest.TestCase):
 
         popup()
         self.assertEqual(table.menu.entrycget(1, "label"), "复制任务")
-        self.assertEqual(table.menu.entrycget(5, "state"), "disabled")
+        self.assertEqual(table.menu.index("end"), 4)
+        self.assertEqual(table.menu.entrycget(4, "label"), "取消任务")
         with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
             table.menu.invoke(2)
             copy.assert_called_once_with(original.text)
@@ -478,10 +479,31 @@ class UITests(unittest.TestCase):
         app.tasks["2"].status = "done"
         app._render_queue()
         popup()
-        self.assertEqual(table.menu.entrycget(4, "state"), "disabled")
-        self.assertEqual(table.menu.entrycget(5, "state"), "normal")
-        table.menu.invoke(5)
+        self.assertEqual(table.menu.index("end"), 4)
+        self.assertEqual(table.menu.entrycget(4, "label"), "移出队列")
+        table.menu.invoke(4)
         self.assertFalse(app.tasks)
+
+    def test_bulk_cleanup_only_clears_tasks_finished_before_popup(self):
+        app = self.app
+        table = app.q_tree
+        for i, status in enumerate(("waiting", "done", "failed"), start=1):
+            task = gui.ScheduledTask(str(i), "test", self.threads[0], "message",
+                                     time.time() + i * 100, 1, 5)
+            task.status = status
+            app.tasks[task.task_id] = task
+        app._render_queue()
+        self.root.update()
+        with patch.object(table.menu, "tk_popup"):
+            table.body.event_generate("<Button-3>", x=10, y=8)
+            self.assertEqual(table.menu.index("end"), 4)
+            table.body.event_generate("<Button-3>", x=10, y=table.row_height + 8)
+            self.assertEqual(table.menu.entrycget(5, "label"), "清理全部已结束任务（2）")
+            app.tasks["1"].status = "done"
+            app._render_queue()
+            table.menu.invoke(5)
+        self.assertEqual(list(app.tasks), ["1"])
+        self.assertEqual([row.task_id for row in table.rows], ["1"])
 
     def test_cancel_removes_retries_but_never_hides_in_flight_send(self):
         app = self.app
@@ -495,7 +517,7 @@ class UITests(unittest.TestCase):
         self.assertTrue(task.stopped)
         self.assertFalse(app.tasks)
         self.assertFalse(app.q_tree.rows)
-        self.assertTrue(app.clear_btn.instate(["disabled"]))
+        self.assertEqual(app.finished_ids(), [])
 
     def test_column_drag_persists_resizes_and_resets(self):
         table = self.app.q_tree

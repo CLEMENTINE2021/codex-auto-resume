@@ -35,8 +35,6 @@ class TaskQueue(ttk.Frame):
         self.menu.add_command(command=app.duplicate_selected_task)
         self.menu.add_command(command=app.copy_selected_message)
         self.menu.add_separator()
-        self.menu.add_command(command=app.cancel_selected_task)
-        self.menu.add_command(command=app.remove_finished_task)
         self.rows = []
         self.selected = None
         self.offset = 0
@@ -158,8 +156,6 @@ class TaskQueue(ttk.Frame):
         duplicate_key = "Command+D" if self.tk.call("tk", "windowingsystem") == "aqua" else "Ctrl+D"
         self.menu.entryconfigure(1, label=t("duplicate"), accelerator=duplicate_key)
         self.menu.entryconfigure(2, label=t("copy_message"))
-        self.menu.entryconfigure(4, label=t("cancel"), accelerator="Delete")
-        self.menu.entryconfigure(5, label=t("remove"))
         self.empty = t("empty")
         self._draw()
 
@@ -199,9 +195,20 @@ class TaskQueue(ttk.Frame):
     def _context_menu(self, event):
         self._click(event)
         if self.selected:
-            self.menu.entryconfigure(0, state="normal" if self.app.can_edit_selected() else "disabled")
-            self.menu.entryconfigure(4, state="normal" if self.app.can_cancel_selected() else "disabled")
-            self.menu.entryconfigure(5, state="normal" if self.app.can_remove_selected() else "disabled")
+            app = self.app
+            self.menu.entryconfigure(0, state="normal" if app.can_edit_selected() else "disabled")
+            self.menu.delete(4, "end")
+            if app.can_remove_selected():
+                self.menu.add_command(label=app.t("remove"), command=app.remove_finished_task)
+                finished = app.finished_ids()
+                if len(finished) > 1:
+                    # Leave tasks that finish while the menu is open in the queue.
+                    self.menu.add_command(label=app.t("clear", len(finished)),
+                                          command=lambda: app.clear_finished_tasks(finished))
+            else:
+                self.menu.add_command(label=app.t("cancel"), accelerator="Delete",
+                                      state="normal" if app.can_cancel_selected() else "disabled",
+                                      command=app.cancel_selected_task)
             # Tk owns the popup grab until dismissal. Releasing it here loses outside clicks on X11.
             self.menu.tk_popup(event.x_root, event.y_root)
         return "break"

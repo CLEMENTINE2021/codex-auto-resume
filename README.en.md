@@ -46,7 +46,7 @@ If reset information is missing or expired, check again or choose a different sc
 - **Duplicate task** (Ctrl+D, or ⌘D on Mac) opens a prefilled form. The original keeps running. Confirm to create a separate task with a new number.
 - **Copy message** copies the full text to your clipboard.
 - **Cancel task** (Delete) stops a waiting or retrying task and removes it immediately.
-- **Remove from queue** removes one finished or failed task. **Clear finished** removes all of them.
+- Right-click a completed or failed task and choose **Remove from queue** to remove that entry. With two or more finished tasks, the menu also shows **Clear all finished tasks** and the count.
 - Click outside the menu or press Esc to close it. Drag the dividers between headers to resize columns. Widths are remembered on exit. Double-click any divider to reset all widths.
 
 ## Language

@@ -600,8 +600,7 @@ class CodexAutoResumeApp:
         toolbar.pack(fill="x", padx=p(7), pady=(p(7), p(3)))
         self.new_btn = self._button(toolbar, "new", self._new_task, "Action.TButton")
         self.cancel_btn = self._button(toolbar, "cancel", self.cancel_selected_task)
-        self.clear_btn = self._button(toolbar, "clear", self.clear_finished_tasks)
-        for button in (self.new_btn, self.cancel_btn, self.clear_btn):
+        for button in (self.new_btn, self.cancel_btn):
             button.pack(side="left", padx=p(2))
         for key in ("en", "zh", "auto"):
             button = ttk.Radiobutton(toolbar, variable=self.language_var, value=key,
@@ -1137,16 +1136,19 @@ class CodexAutoResumeApp:
             del self.tasks[self.q_tree.selected]
             self._render_queue()
 
-    def clear_finished_tasks(self):
-        for tid, task in list(self.tasks.items()):
-            if task.status in FINAL:
+    def finished_ids(self):
+        return [tid for tid, task in self.tasks.items() if task.status in FINAL]
+
+    def clear_finished_tasks(self, task_ids=None):
+        if task_ids is None:
+            task_ids = self.finished_ids()
+        for tid in task_ids:
+            if tid in self.tasks and self.tasks[tid].status in FINAL:
                 del self.tasks[tid]
         self._render_queue()
 
     def _queue_buttons(self):
         self.cancel_btn.configure(state="normal" if self.can_cancel_selected() else "disabled")
-        self.clear_btn.configure(state="normal" if any(t.status in FINAL for t in self.tasks.values())
-                                 else "disabled")
 
     def _render_queue(self):
         now = time.time()

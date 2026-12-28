@@ -117,7 +117,7 @@ STRINGS = {
     "back": ("Cancel", "取消"),
     "queue": ("Queue", "任务队列"),
     "cancel": ("Cancel task", "取消任务"),
-    "clear": ("Clear finished", "清理已结束"),
+    "clear": ("Clear all finished tasks ({0})", "清理全部已结束任务（{0}）"),
     "account": ("Account", "账号"),
     "countdown": ("Remaining", "剩余时间"),
     "status": ("Status", "状态"),
