@@ -6,11 +6,15 @@
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-### [v1.3.1 · 立即发送 / Send now](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.1)
+### [v1.3.1 · 立即发送与队列操作 / Send now and queue controls](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.1)
 
 在添加或编辑任务时，选择 **设置发送时间 → 立即发送**，核对会话和消息后点击 **确认发送**。仅切换选项不会发送消息。
 
 In **Add task** or **Edit task**, choose **Send now** under **Send time**. Check the session and message, then click **Confirm send**. Selecting the option alone never sends a message.
+
+右键可复制任务、复制发送内容或取消任务。取消后任务立即从队列移除。拖动表头分隔线可调整列宽，双击分隔线恢复默认布局。
+
+Right-click to duplicate a task, copy its message or cancel it. Cancelled tasks disappear immediately. Drag a column divider to resize, or double-click it to restore the default layout.
 
 ### 下载最新版 / Download the latest release
 
@@ -42,6 +46,18 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 编辑时会暂停该任务的发送，并显示原定发送时刻。只改消息不会重启倒计时。保存后沿用原任务编号，取消编辑会恢复原计划。如果原定时间已过，程序会先询问是否立即发送原消息。
 
 正在发送的任务暂时不能编辑。已结束的任务可以修改后**重新排队**。新建任务时设置的重试次数、间隔和检测范围会作为下次添加的默认值。编辑已有任务只影响该任务。
+
+### 队列操作
+
+| 操作 | 用法 |
+| --- | --- |
+| 复制任务 | 右键选择**复制任务**，或按 Ctrl+D（Mac 上用 ⌘D）。副本会带入原会话、时间、消息和设置，确认后分配新编号。原任务照常执行。 |
+| 复制发送内容 | 将完整消息复制到剪贴板，不创建任务。 |
+| 取消任务 | 通过右键、工具栏或 Delete 键取消等待或重试中的任务。取消后立即移除，不保留队列记录。 |
+| 移出队列 | 单独移除已完成或失败的任务。**清理已结束**会一次移除所有已结束的任务。 |
+| 调整列宽 | 拖动表头分隔线。程序退出时保存列宽比例，双击任意分隔线可恢复默认列宽。 |
+
+点菜单外的任意位置或按 Esc 即可收起右键菜单。
 
 **请保持程序运行、电脑唤醒。关闭程序会取消等待中的任务。** 账号选择用于匹配额度信息，实际发送使用 Codex CLI 当前登录的账号。
 

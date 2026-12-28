@@ -159,10 +159,10 @@ class UITests(unittest.TestCase):
         app._new_task()
         self.assertEqual(app.message.get("1.0", "end-1c"), "Continue testing")
         app._close_dialog()
-        app.cancel_selected_task()
+        app.cancel_btn.invoke()
         self.language("en")
-        self.assertEqual(app.q_tree.rows[0].status, "Cancelled")
-        app.clear_finished_tasks()
+        self.assertEqual(app.q_tree.rows, [])
+        self.assertIsNone(app.q_tree.selected)
         self.assertFalse(app.tasks)
         self.assertEqual(app.lang, "en")
 
@@ -269,8 +269,9 @@ class UITests(unittest.TestCase):
         table._move("Up", -1)
         self.assertEqual(table.selected, "0")
         app.cancel_selected_task()
-        self.assertEqual(app.tasks["0"].status, "cancelled")
-        self.assertEqual(table.selected, "0")
+        self.assertNotIn("0", app.tasks)
+        self.assertIsNone(table.selected)
+        self.assertEqual(len(table.rows), 15)
         app.clear_finished_tasks()
         self.assertIsNone(table.selected)
         self.assertEqual(len(table.rows), 14)
@@ -359,7 +360,9 @@ class UITests(unittest.TestCase):
         self.assertFalse(task.stopped or task.editing)
         self.assertEqual(task.text, "继续beta")
         self.assertEqual(app.cfg["retry_delay_seconds"], 45)
-        app.cancel_selected_task()
+        task.stop()
+        task.status = "failed"
+        app._render_queue()
         app.edit_selected_task()
         self.wait_until(lambda: app._selected_thread())
         self.assertEqual(app.add_btn.cget("text"), "Requeue")
@@ -427,3 +430,100 @@ class UITests(unittest.TestCase):
             self.wait_until(lambda: app.tasks["1"].status == "done")
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "alpha", "new message"])
+
+    def test_duplicate_cancel_and_remove_from_context_menu(self):
+        app = self.app
+        table = app.q_tree
+        original = self.add_timer("beta")
+        self.root.update()
+
+        def popup():
+            with patch.object(table.menu, "tk_popup") as show, patch.object(table.menu, "grab_release") as release:
+                table.body.event_generate("<Button-3>", x=10, y=8)
+                self.root.update()
+                show.assert_called_once()
+                release.assert_not_called()
+
+        popup()
+        self.assertEqual(table.menu.entrycget(1, "label"), "复制任务")
+        self.assertEqual(table.menu.entrycget(5, "state"), "disabled")
+        with patch.object(self.root, "clipboard_clear"), patch.object(self.root, "clipboard_append") as copy:
+            table.menu.invoke(2)
+            copy.assert_called_once_with(original.text)
+        table.menu.invoke(1)
+        self.wait_until(lambda: app._selected_thread())
+        self.assertFalse(original.editing)
+        self.assertEqual(app._selected_thread()["id"], original.thread["id"])
+        self.assertEqual(app.message.get("1.0", "end-1c"), original.text)
+        self.assertEqual(app.retry_delay.get(), "45")
+        self.assertEqual(len(app.tasks), 1)
+        app._close_dialog()
+        self.assertEqual(len(app.tasks), 1)
+        app.duplicate_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.mode_buttons["timer"].invoke()
+        app._preset(1, 0)
+        app.message.insert("end", " copy")
+        app.add_btn.invoke()
+        self.assertEqual(len(app.tasks), 2)
+        self.assertEqual(app.tasks["2"].text, original.text + " copy")
+        self.assertFalse(original.stopped)
+        popup()
+        table.menu.invoke(4)
+        self.assertTrue(original.stopped)
+        self.assertNotIn(original.task_id, app.tasks)
+        self.assertEqual([row.task_id for row in table.rows], ["2"])
+        self.assertEqual(app.tasks["2"].status, "waiting")
+        app.tasks["2"].stop()
+        app.tasks["2"].status = "done"
+        app._render_queue()
+        popup()
+        self.assertEqual(table.menu.entrycget(4, "state"), "disabled")
+        self.assertEqual(table.menu.entrycget(5, "state"), "normal")
+        table.menu.invoke(5)
+        self.assertFalse(app.tasks)
+
+    def test_cancel_removes_retries_but_never_hides_in_flight_send(self):
+        app = self.app
+        task = self.add_timer("alpha")
+        task.status = "sending"
+        app.cancel_selected_task()
+        self.assertIn(task.task_id, app.tasks)
+        self.assertFalse(task.stopped)
+        task.status = "retrying"
+        app.cancel_selected_task()
+        self.assertTrue(task.stopped)
+        self.assertFalse(app.tasks)
+        self.assertFalse(app.q_tree.rows)
+        self.assertTrue(app.clear_btn.instate(["disabled"]))
+
+    def test_column_drag_persists_resizes_and_resets(self):
+        table = self.app.q_tree
+        before = table.widths.copy()
+        header = table.heads[2]
+        x = header.winfo_width() - 2
+        header.event_generate("<ButtonPress-1>", x=x, y=6)
+        header.event_generate("<B1-Motion>", x=x + 25, y=6)
+        header.event_generate("<ButtonRelease-1>", x=x + 25, y=6)
+        self.root.update()
+        after = table.widths.copy()
+        self.assertEqual(after[2], before[2] + 25)
+        self.assertEqual(after[3], before[3] - 25)
+        self.assertEqual(sum(after), table.body.winfo_width())
+        self.app._on_close()
+        self.root = gui.tk.Tk()
+        self.app = gui.CodexAutoResumeApp(self.root)
+        self.root.update()
+        table = self.app.q_tree
+        self.assertIn("queue_column_shares", self.app.cfg)
+        self.assertEqual(table.widths, after)
+        self.root.geometry("810x400")
+        self.root.update()
+        self.assertEqual(sum(table.widths), table.body.winfo_width())
+        self.assertTrue(all(w >= minimum for w, minimum in zip(table.widths, table.minimums)))
+        header = table.heads[1]
+        for _ in range(2):
+            header.event_generate("<ButtonPress-1>", x=1, y=6)
+            header.event_generate("<ButtonRelease-1>", x=1, y=6)
+        self.root.update()
+        self.assertNotIn("queue_column_shares", self.app.cfg)

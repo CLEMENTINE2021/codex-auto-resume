@@ -423,12 +423,14 @@ class ScheduledTask:
             self.editing = False
             self.condition.notify_all()
 
-    def stop(self):
+    def stop(self, *, pending_only=False):
         with self.condition:
+            # A worker may have started sending since the menu was opened.
+            if pending_only and (self.status not in ("waiting", "retrying") or self.editing):
+                return False
             self.stopped = True
-            if self.status in ("waiting", "retrying"):
-                self.status = "cancelled"
             self.condition.notify_all()
+            return True
 
     def wait_to_send(self):
         with self.condition:
@@ -446,7 +448,7 @@ class ScheduledTask:
 
 MUTED = "#555555"
 PRIMARY, GREEN, RED = "#123b6a", "#176533", "#ae2215"
-FINAL = {"done", "failed", "cancelled"}
+FINAL = {"done", "failed"}
 STATE_LOCK = threading.Lock()
 
 
@@ -496,7 +498,7 @@ class CodexAutoResumeApp:
         self.tasks = {}
         self.task_counter = 0
         self.events = queue.SimpleQueue()
-        self.dialog = self.editing_task = None
+        self.dialog = self.editing_task = self.source_task = None
         self.accounts, self.all_threads, self.filtered_threads = [], [], []
         self.last_account = self.last_thread = None
         self.cli_state = "waiting_cli"
@@ -727,7 +729,7 @@ class CodexAutoResumeApp:
         stamp, error = self._time()
         if not self._selected_thread():
             error = "select"
-        elif self.editing_task and self.last_account and not self._selected_account():
+        elif self.source_task and self.last_account and not self._selected_account():
             error = "choose_account"
         color = MUTED if error in ("select", "detecting") else RED
         if error:
@@ -761,13 +763,25 @@ class CodexAutoResumeApp:
         if self.can_edit_selected():
             self._new_task(self._selected_task())
 
-    def _new_task(self, task=None):
+    def duplicate_selected_task(self, event=None):
+        task = self._selected_task()
+        if task and not self.dialog:
+            self._new_task(task, duplicate=True)
+
+    def copy_selected_message(self):
+        task = self._selected_task()
+        if task:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(task.text)
+
+    def _new_task(self, task=None, *, duplicate=False):
         if self.dialog:
             self.dialog.lift()
             return
-        if task and not task.start_edit():
+        if task and not duplicate and not task.start_edit():
             return
-        self.editing_task = task
+        self.source_task = task
+        self.editing_task = None if duplicate else task
         self.saved_selection = self.last_account, self.last_thread
         if task:
             self.last_account = task.account_key
@@ -784,7 +798,9 @@ class CodexAutoResumeApp:
         for var, value in zip(self.clock, when.strftime("%H %M %S").split()):
             var.set(value)
         p = self.p
-        title = self.t("edit_title", task.task_id) if task else self.t("new_title")
+        title = self.t("new_title")
+        if task:
+            title = self.t("duplicate_title" if duplicate else "edit_title", task.task_id)
         win = self.dialog = self._window(title, 778, 620)
         win.protocol("WM_DELETE_WINDOW", self._close_dialog)
         win.bind("<Escape>", lambda _: self._close_dialog())
@@ -794,7 +810,9 @@ class CodexAutoResumeApp:
         footer = ttk.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(p(7), 0))
         self._button(footer, "back", self._close_dialog).pack(side="right")
-        self.scheduled_action = "queue_add" if not task else ("requeue" if task.status in FINAL else "save")
+        self.scheduled_action = "queue_add"
+        if self.editing_task:
+            self.scheduled_action = "requeue" if task.status in FINAL else "save"
         self.add_btn = self._button(footer, self.scheduled_action, self.add_task_to_queue, "Action.TButton")
         self.add_btn.pack(side="right", padx=p(6))
         self.dialog_time = self._label(footer, font=self.bold)
@@ -880,13 +898,14 @@ class CodexAutoResumeApp:
         if self.dialog:
             task = self.editing_task
             if task:
-                if not saved and task.status not in FINAL and task.target_ts <= time.time():
+                if not saved and not task.stopped and task.status not in FINAL and task.target_ts <= time.time():
                     if not messagebox.askyesno(self.t("edit"), self.t("overdue"), parent=self.dialog):
                         return
                 task.finish_edit(replace=saved)
                 self.editing_task = None
             if not saved or task:
                 self.last_account, self.last_thread = self.saved_selection
+            self.source_task = None
             self.data_version += 1
             self._cancel_scan()
             self.checking = False
@@ -911,7 +930,7 @@ class CodexAutoResumeApp:
                 messagebox.showerror(self.t("warning"), self.t("error", str(result)), parent=self.dialog)
                 result = ([], [])
             self.accounts, self.all_threads = result
-            task = self.editing_task
+            task = self.source_task
             if task and not any(th["id"] == task.thread["id"] for th in self.all_threads):
                 self.all_threads = [task.thread, *self.all_threads]
             labels = []
@@ -977,7 +996,7 @@ class CodexAutoResumeApp:
         account, thread = self._selected_account(), self._selected_thread()
         if account:
             self.last_account = account["key"]
-        elif not self.editing_task:
+        elif not self.source_task:
             self.last_account = None
         if not thread:
             self.selected_id = None
@@ -1039,7 +1058,7 @@ class CodexAutoResumeApp:
         thread = self._selected_thread()
         account = self._selected_account()
         old = self.editing_task
-        if not thread or (old and self.last_account and not account):
+        if not thread or (self.source_task and self.last_account and not account):
             return
         try:
             retries, delay = int(self.retries.get()), int(self.retry_delay.get())
@@ -1076,7 +1095,7 @@ class CodexAutoResumeApp:
         else:
             self.task_counter += 1
             tid = str(self.task_counter)
-        buffer = old.buffer_seconds if old else self.cfg["buffer_seconds"]
+        buffer = self.source_task.buffer_seconds if self.source_task else self.cfg["buffer_seconds"]
         try:
             value = int(self.buffer_var.get())
             if 0 <= value <= 600:
@@ -1099,10 +1118,23 @@ class CodexAutoResumeApp:
     def _selected_task(self):
         return self.tasks.get(self.q_tree.selected)
 
+    def can_cancel_selected(self):
+        task = self._selected_task()
+        return task is not None and task.status in ("waiting", "retrying") and not self.dialog
+
     def cancel_selected_task(self):
         task = self._selected_task()
-        if task and task.status in ("waiting", "retrying"):
-            task.stop()
+        if task and not self.dialog and task.stop(pending_only=True):
+            del self.tasks[task.task_id]
+            self._render_queue()
+
+    def can_remove_selected(self):
+        task = self._selected_task()
+        return task is not None and task.status in FINAL and not self.dialog
+
+    def remove_finished_task(self):
+        if self.can_remove_selected():
+            del self.tasks[self.q_tree.selected]
             self._render_queue()
 
     def clear_finished_tasks(self):
@@ -1112,9 +1144,7 @@ class CodexAutoResumeApp:
         self._render_queue()
 
     def _queue_buttons(self):
-        task = self._selected_task()
-        can_cancel = task and task.status in ("waiting", "retrying")
-        self.cancel_btn.configure(state="normal" if can_cancel else "disabled")
+        self.cancel_btn.configure(state="normal" if self.can_cancel_selected() else "disabled")
         self.clear_btn.configure(state="normal" if any(t.status in FINAL for t in self.tasks.values())
                                  else "disabled")
 

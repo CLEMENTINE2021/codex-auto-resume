@@ -8,6 +8,8 @@ English · [简体中文](README.md)
 
 In **Add task** or **Edit task**, choose **Send now** under **Send time**. Check the session and message, then click **Confirm send**. Selecting the option alone never sends a message.
 
+Right-click to duplicate a task, copy its message or cancel it. Cancelled tasks disappear immediately. Drag a column divider to resize, or double-click it to restore the default layout.
+
 [Download the latest release](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest). The desktop builds include Python and Tk. You need a signed-in Codex CLI on your PATH to send messages.
 
 | System | Download | Launch |
@@ -38,6 +40,14 @@ Tasks currently sending cannot be edited. Edit a finished task and choose **Requ
 **Keep the app open and the computer awake.** Closing the app cancels pending tasks. The CLI sends as the currently signed-in user. Choosing an account helps match reset data, but does not switch CLI accounts. Close the matching session in the desktop client to avoid a write conflict.
 
 If reset information is missing or expired, check again or choose a different scheduling mode. The **Settings** section in **Add task** sets the detection scope and retry defaults for future tasks. When editing an existing task, these changes apply to that task only.
+
+## Queue controls
+
+- **Duplicate task** (Ctrl+D, or ⌘D on Mac) opens a prefilled form. The original keeps running. Confirm to create a separate task with a new number.
+- **Copy message** copies the full text to your clipboard.
+- **Cancel task** (Delete) stops a waiting or retrying task and removes it immediately.
+- **Remove from queue** removes one finished or failed task. **Clear finished** removes all of them.
+- Click outside the menu or press Esc to close it. Drag the dividers between headers to resize columns. Widths are remembered on exit. Double-click any divider to reset all widths.
 
 ## Language
 
