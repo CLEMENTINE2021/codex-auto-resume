@@ -103,6 +103,8 @@ STRINGS = {
     "default": ("Continue", "继续"),
     "queue_add": ("Add to queue", "加入队列"),
     "now": ("Send now", "立即发送"),
+    "now_hint": ("Click Confirm send to send the message without waiting for a reset.", "点击「确认发送」后立即发送，无需等待额度重置。"),
+    "confirm_send": ("Confirm send", "确认发送"),
     "scope": ("Check selected session only", "仅检测选中会话的重置时间"),
     "retries": ("Retries", "最大重试次数"),
     "interval": ("Retry interval (s)", "重试间隔（秒）"),

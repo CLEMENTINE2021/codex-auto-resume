@@ -4,9 +4,9 @@ English · [简体中文](README.md)
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-**[What’s new in v1.3.0](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.0)**
+**[What’s new in v1.3.1](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.1)**
 
-Right-click a row and choose **Edit task**, or select it and press **F2**. Change the session, send time, message and retry settings in one window.
+In **Add task** or **Edit task**, choose **Send now** under **Send time**. Check the session and message, then click **Confirm send**. Selecting the option alone never sends a message.
 
 [Download the latest release](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest). The desktop builds include Python and Tk. You need a signed-in Codex CLI on your PATH to send messages.
 
@@ -25,8 +25,8 @@ Windows builds are unsigned. macOS builds use an ad hoc signature and have not b
 The queue shows the nearest deadline first, with finished tasks at the bottom. The countdown turns orange in the last minute. Each session title appears above a preview of its message.
 
 1. Click **Add task** (Ctrl+N). Choose an account and search for a session by title, directory or ID.
-2. Choose **After reset** for a detected reset plus a buffer (30 seconds by default), **Countdown** for a delay starting when you add the task, or **Date & time** for a local date and time.
-3. Write the message, check the send time and click **Add to queue**. **Send now** bypasses the schedule.
+2. Choose **After reset** for a detected reset plus a buffer (30 seconds by default), **Countdown** for a delay starting when you add the task, **Date & time** for a local date and time, or **Send now** for immediate delivery.
+3. Write the message and check the session. Click **Add to queue** for a scheduled message or **Confirm send** for immediate delivery.
 4. To edit a task, right-click the row and choose **Edit task**. You can also double-click it or press F2 or Enter.
 
 ![Add task dialog](docs/add-en.png)

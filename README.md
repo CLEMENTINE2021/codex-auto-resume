@@ -6,11 +6,11 @@
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-### [v1.3.0 · 编辑任务 / Edit tasks](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.0)
+### [v1.3.1 · 立即发送 / Send now](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.1)
 
-右键点击队列中的任务，选择**编辑任务**，即可修改会话、发送时间、消息和重试设置。也可以选中任务后按 **F2**。主窗口只保留添加、取消和清理操作。
+在添加或编辑任务时，选择 **设置发送时间 → 立即发送**，核对会话和消息后点击 **确认发送**。仅切换选项不会发送消息。
 
-Right-click a row and choose **Edit task**, or select it and press **F2**. Change the session, send time, message and retry settings in one window.
+In **Add task** or **Edit task**, choose **Send now** under **Send time**. Check the session and message, then click **Confirm send**. Selecting the option alone never sends a message.
 
 ### 下载最新版 / Download the latest release
 
@@ -34,7 +34,7 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 
 1. 点击**添加任务**（Ctrl+N），选择账号和会话。可按标题、目录或会话 ID 搜索。
 2. 设置**发送时间**，填写**发送内容**。默认等额度重置后再发送“继续”。
-3. 核对预计发送时间和会话占用情况，再点**加入队列**。点击**立即发送**会跳过定时。
+3. 核对会话和消息。定时任务点击**加入队列**。如果选择了**立即发送**，点击**确认发送**。
 4. 要修改任务，右键选择**编辑任务**，也可以双击或选中后按 **F2** 或 **Enter**。
 
 ![添加任务示例](docs/add-zh.png)
@@ -50,11 +50,12 @@ The desktop builds include Python. To send messages, sign in to the Codex CLI an
 | 额度重置后 | 选择会话后检测重置时间，默认额外等待 30 秒。如果时间已过或没有检测到，请重新检测，或改用其他方式。 |
 | 倒计时 | 从加入队列开始计时，可一键选 1 分钟或 5 小时，也可以调节时、分、秒。 |
 | 指定时间 | 选择今天、明天或其他日期，按电脑本地时间发送。日期也可手动输入 `YYYY-MM-DD`。 |
+| 立即发送 | 无需设置日期或倒计时。点击**确认发送**后执行。 |
 
 ## 核心功能
 
 - **睡眠值守 · 自动续跑**：读取 `rate_limits` 中的 `resets_at` 时间戳，自动加上缓冲秒数（默认 30s），到点自动调用 `codex exec resume` 续发提示词。
-- **多任务队列与实时倒计时**：支持同时排期多个会话，1 秒级刷新倒计时、任务状态和会话锁状态；支持立即发送（测试）、取消选中任务、清理已完成任务。
+- **多任务队列与实时倒计时**：支持同时排期多个会话，1 秒级刷新倒计时、任务状态和会话锁状态；支持立即发送、取消选中任务、清理已完成任务。
 - **精准会话检测**：支持「仅检测选中会话的重置时间」，避免多账号同 `plan_type` 下 `rate_limits` 串台。
 - **过期时间预警 & 快捷按钮**：重置时间已过时会标红并暂停排队。倒计时提供「1 分钟」「5 小时」快捷按钮。
 - **线程占用检测与防冲突提醒**：跨平台检测 `~/.codex/thread-writer-locks/<thread_id>.lock`（Windows 使用 `msvcrt.locking`，Linux/macOS 使用 `fcntl.flock`），实时显示 `空闲` / `占用中`；如果会话正在桌面端打开，避免盲目重发导致 `thread-store conflict`。

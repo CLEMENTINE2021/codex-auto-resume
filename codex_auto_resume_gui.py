@@ -458,6 +458,8 @@ def duration(seconds):
 
 def target_time(mode, now, *, reset=None, delay=0, clock=(0, 0, 0), date=""):
     """Convert the displayed fields to a local timestamp or a translated error key."""
+    if mode == "now":
+        return now, None
     if mode == "reset":
         if not 0 <= delay <= 600:
             return None, "invalid_buffer"
@@ -668,7 +670,10 @@ class CodexAutoResumeApp:
         for child in self.fields.winfo_children():
             child.destroy()
         box, mode, p = self.fields, self.mode.get(), self.p
-        if mode == "reset":
+        self.add_btn.configure(text=self.t("confirm_send" if mode == "now" else self.scheduled_action))
+        if mode == "now":
+            self._label(box, "now_hint", fg=MUTED, font=self.small).pack(side="left", pady=p(5))
+        elif mode == "reset":
             self._label(box, "delay").pack(side="left")
             ttk.Spinbox(box, from_=0, to=600, textvariable=self.buffer_var, width=5,
                         justify="center").pack(side="left", padx=p(5))
@@ -699,6 +704,8 @@ class CodexAutoResumeApp:
 
     def _time(self):
         mode = self.mode.get()
+        if mode == "now":
+            return target_time(mode, time.time())
         if mode == "reset":
             if self.checking:
                 return None, "detecting"
@@ -723,11 +730,14 @@ class CodexAutoResumeApp:
         elif self.editing_task and self.last_account and not self._selected_account():
             error = "choose_account"
         color = MUTED if error in ("select", "detecting") else RED
-        self.dialog_time.configure(text=self.t(error) if error else self.t("sending_at", fmt_ts(stamp)),
-                                   foreground=color if error else PRIMARY)
+        if error:
+            preview = self.t(error)
+        elif self.mode.get() == "now":
+            preview = self.t("now")
+        else:
+            preview = self.t("sending_at", fmt_ts(stamp))
+        self.dialog_time.configure(text=preview, foreground=color if error else PRIMARY)
         self.add_btn.configure(state="disabled" if error else "normal")
-        if not self.editing_task:
-            self.now_btn.configure(state="normal" if self._selected_thread() else "disabled")
 
     def _window(self, title, width, height):
         win = tk.Toplevel(self.root)
@@ -784,12 +794,9 @@ class CodexAutoResumeApp:
         footer = ttk.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(p(7), 0))
         self._button(footer, "back", self._close_dialog).pack(side="right")
-        action = "queue_add" if not task else ("requeue" if task.status in FINAL else "save")
-        self.add_btn = self._button(footer, action, self.add_task_to_queue, "Action.TButton")
+        self.scheduled_action = "queue_add" if not task else ("requeue" if task.status in FINAL else "save")
+        self.add_btn = self._button(footer, self.scheduled_action, self.add_task_to_queue, "Action.TButton")
         self.add_btn.pack(side="right", padx=p(6))
-        if not task:
-            self.now_btn = self._button(footer, "now", self.send_now)
-            self.now_btn.pack(side="right")
         self.dialog_time = self._label(footer, font=self.bold)
         self.dialog_time.pack(side="left")
 
@@ -819,9 +826,12 @@ class CodexAutoResumeApp:
         plan = section("plan", "bottom")
         modes = ttk.Frame(plan)
         modes.pack(fill="x")
-        for key in ("reset", "timer", "custom"):
-            ttk.Radiobutton(modes, text=self.t(key), variable=self.mode, value=key,
-                            command=self._show_mode).pack(side="left", padx=(0, p(18)))
+        self.mode_buttons = {}
+        for key in ("reset", "timer", "custom", "now"):
+            button = ttk.Radiobutton(modes, text=self.t(key), variable=self.mode, value=key,
+                                     command=self._show_mode)
+            button.pack(side="left", padx=(0, p(18)))
+            self.mode_buttons[key] = button
         self._label(modes, "local", fg=MUTED, font=self.small).pack(side="right")
         self.fields = ttk.Frame(plan)
         self.fields.pack(fill="x", pady=p(5))
@@ -1026,16 +1036,10 @@ class CodexAutoResumeApp:
         self.detect_label.configure(text="   ·   ".join(parts), foreground=RED if busy else GREEN)
 
     def add_task_to_queue(self):
-        self._enqueue(False)
-
-    def send_now(self):
-        self._enqueue(True)
-
-    def _enqueue(self, immediate):
         thread = self._selected_thread()
         account = self._selected_account()
         old = self.editing_task
-        if not thread or (old and (immediate or (self.last_account and not account))):
+        if not thread or (old and self.last_account and not account):
             return
         try:
             retries, delay = int(self.retries.get()), int(self.retry_delay.get())
@@ -1059,7 +1063,7 @@ class CodexAutoResumeApp:
                 self.t("lock_title"), self.t("lock_warn", thread["id"]), parent=self.dialog):
             return
         # Compute the deadline after confirmation, so a countdown never starts early.
-        stamp, error = (int(time.time()), None) if immediate else self._time()
+        stamp, error = self._time()
         if error:
             self._preview()
             return

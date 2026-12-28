@@ -16,6 +16,9 @@ import i18n
 
 
 class SchedulingTests(unittest.TestCase):
+    def test_now_uses_current_time(self):
+        self.assertEqual(gui.target_time("now", 123.5), (123.5, None))
+
     def test_reset(self):
         self.assertEqual(gui.target_time("reset", 100, reset=150, delay=30), (180, None))
         self.assertEqual(gui.target_time("reset", 100), (None, "no_reset"))
@@ -183,8 +186,58 @@ class UITests(unittest.TestCase):
             self.wait_until(lambda: not app.checking)
             self.assertIsNone(app.reset_info)
             self.assertTrue(app.add_btn.instate(["disabled"]))
-            self.assertTrue(app.now_btn.instate(["!disabled"]))
+            app.mode_buttons["now"].invoke()
+            self.assertTrue(app.add_btn.instate(["!disabled"]))
             app._close_dialog()
+
+    def test_now_requires_confirmation_and_resets_on_new_task(self):
+        app = self.app
+        app._new_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.buffer_var.set("invalid")
+        app.mode_buttons["now"].invoke()
+        self.assertEqual(app.add_btn.cget("text"), "确认发送")
+        self.assertEqual(app.dialog_time.cget("text"), "立即发送")
+        self.assertIsNone(app.scan_timer)
+        self.assertFalse(app.tasks)
+        app.search_var.set("no such thread")
+        self.assertTrue(app.add_btn.instate(["disabled"]))
+        app.search_var.set("alpha")
+        app.mode_buttons["timer"].invoke()
+        self.assertEqual(app.add_btn.cget("text"), "加入队列")
+        app.mode_buttons["now"].invoke()
+        with patch.object(app, "_run_task_worker") as worker:
+            before = time.time()
+            app.add_btn.invoke()
+            self.wait_until(lambda: worker.called)
+            worker.assert_called_once_with(app.tasks["1"])
+            self.assertLessEqual(before, app.tasks["1"].target_ts)
+            self.assertLessEqual(app.tasks["1"].target_ts, time.time())
+        app._new_task()
+        self.assertEqual(app.mode.get(), "reset")
+        app._close_dialog()
+
+    def test_edit_to_now_replaces_the_original_once(self):
+        app = self.app
+        self.language("en")
+        old = self.add_timer("beta")
+        app.edit_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.mode_buttons["now"].invoke()
+        self.assertEqual(app.add_btn.cget("text"), "Confirm send")
+        self.assertTrue(old.editing)
+        app.mode_buttons["custom"].invoke()
+        self.assertEqual(app.add_btn.cget("text"), "Save")
+        app.mode_buttons["now"].invoke()
+        with patch.object(gui, "load_run_state", return_value={}), \
+             patch.object(gui, "save_run_state"), patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            app.add_btn.invoke()
+            self.wait_until(lambda: app.tasks["1"].status == "done")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "beta", "Continuebeta"])
+            self.assertTrue(old.stopped)
+            self.assertEqual(len(app.tasks), 1)
 
     def test_language_config(self):
         self.language("en")
