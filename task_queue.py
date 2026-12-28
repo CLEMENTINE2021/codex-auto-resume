@@ -28,7 +28,10 @@ class TaskQueue(ttk.Frame):
         super().__init__(parent)
         self.p = p = app.p
         self.on_select = app._queue_buttons
-        self.on_open = app._details
+        self.on_open = app.edit_selected_task
+        self.can_edit = app.can_edit_selected
+        self.menu = tk.Menu(self, tearoff=False)
+        self.menu.add_command(command=self.on_open)
         self.rows = []
         self.selected = None
         self.offset = 0
@@ -57,6 +60,11 @@ class TaskQueue(ttk.Frame):
         self.body.bind("<Button-1>", self._click)
         self.body.bind("<Double-Button-1>", self._activate)
         self.body.bind("<Return>", self.on_open)
+        self.body.bind("<F2>", self.on_open)
+        self.body.bind("<Button-3>", self._context_menu)
+        if self.tk.call("tk", "windowingsystem") == "aqua":
+            self.body.bind("<Button-2>", self._context_menu)
+            self.body.bind("<Control-Button-1>", self._context_menu)
         for key, step in (("Up", -1), ("Down", 1), ("Prior", -1), ("Next", 1),
                           ("Home", -1), ("End", 1)):
             self.body.bind("<" + key + ">", lambda e, n=step: self._move(e.keysym, n))
@@ -68,6 +76,7 @@ class TaskQueue(ttk.Frame):
     def localize(self, t):
         for label, key in zip(self.heads, (None, "countdown", "session_message", "time_account", "status")):
             label.configure(text=t(key) if key else "#")
+        self.menu.entryconfigure(0, label=t("edit"), accelerator="F2")
         self.empty = t("empty")
         self._draw()
 
@@ -103,6 +112,16 @@ class TaskQueue(ttk.Frame):
         self.body.focus_set()
         index = self.offset + event.y // self.row_height
         self.select(self.rows[index].task_id if 0 <= index < len(self.rows) else None)
+
+    def _context_menu(self, event):
+        self._click(event)
+        if self.selected:
+            self.menu.entryconfigure(0, state="normal" if self.can_edit() else "disabled")
+            try:
+                self.menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                self.menu.grab_release()
+        return "break"
 
     def _activate(self, event):
         self._click(event)

@@ -4,7 +4,9 @@ English · [简体中文](README.md)
 
 **Codex Auto Resume** sends “Continue” or a custom message to a Codex session when your quota resets. You can also set a countdown or pick a local time. The app detects your system language, and you can switch between English and Chinese in the top-right corner.
 
-**[What’s new in v1.2.0](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.2.0)** — The queue now fills the main window. Large countdowns and bold session names make it easy to see what’s next. Press **Ctrl+N** to choose a session, set the time and write your message in one window.
+**[What’s new in v1.3.0](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/tag/v1.3.0)**
+
+Right-click a row and choose **Edit task**, or select it and press **F2**. Change the session, send time, message and retry settings in one window.
 
 [Download the latest release](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest). The desktop builds include Python and Tk. You need a signed-in Codex CLI on your PATH to send messages.
 
@@ -25,13 +27,17 @@ The queue shows the nearest deadline first, with finished tasks at the bottom. T
 1. Click **Add task** (Ctrl+N). Choose an account and search for a session by title, directory or ID.
 2. Choose **After reset** for a detected reset plus a buffer (30 seconds by default), **Countdown** for a delay starting when you add the task, or **Date & time** for a local date and time.
 3. Write the message, check the send time and click **Add to queue**. **Send now** bypasses the schedule.
-4. Double-click a row or press Enter to see task details. Open **Activity** for logs.
+4. To edit a task, right-click the row and choose **Edit task**. You can also double-click it or press F2 or Enter.
 
 ![Add task dialog](docs/add-en.png)
 
+Editing pauses delivery for that task and shows its scheduled local time. Changing the message keeps the original deadline and task number. Cancelling the edit restores the original schedule. If the deadline has passed, the app asks before sending the original message.
+
+Tasks currently sending cannot be edited. Edit a finished task and choose **Requeue** to schedule it again.
+
 **Keep the app open and the computer awake.** Closing the app cancels pending tasks. The CLI sends as the currently signed-in user. Choosing an account helps match reset data, but does not switch CLI accounts. Close the matching session in the desktop client to avoid a write conflict.
 
-If reset information is missing or expired, check again or choose a different scheduling mode. In **Settings**, you can restrict detection to the selected session and adjust retries.
+If reset information is missing or expired, check again or choose a different scheduling mode. The **Settings** section in **Add task** sets the detection scope and retry defaults for future tasks. When editing an existing task, these changes apply to that task only.
 
 ## Language
 

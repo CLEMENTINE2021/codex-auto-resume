@@ -16,7 +16,6 @@ import sys
 import threading
 import time
 import tkinter as tk
-from collections import deque
 from functools import lru_cache
 from tkinter import font, messagebox, ttk
 
@@ -390,9 +389,13 @@ def find_codex_executable() -> str | None:
 
 
 class ScheduledTask:
-    def __init__(self, task_id: str, account_email: str, thread: dict, text: str, target_ts: int, max_retries: int, retry_delay: int):
+    def __init__(self, task_id: str, account_email: str, thread: dict, text: str, target_ts: int, max_retries: int, retry_delay: int, *,
+                 account_key=None, only_selected=False, buffer_seconds=30):
         self.task_id = task_id
         self.account_email = account_email
+        self.account_key = account_key
+        self.only_selected = only_selected
+        self.buffer_seconds = buffer_seconds
         self.thread = thread
         self.text = text
         self.summary = " ".join(text[:256].splitlines())
@@ -400,11 +403,48 @@ class ScheduledTask:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.status = "waiting"
-        self.stop_event = threading.Event()
+        self.condition = threading.Condition()
+        self.editing = False
+        self.stopped = False
         self.state_key = f"{account_email}:{thread['id']}:{int(target_ts)}"
 
+    def start_edit(self):
+        # Claim the task under the same lock as the worker's transition to sending.
+        with self.condition:
+            if self.status == "sending" or self.editing:
+                return False
+            self.editing = True
+            return True
 
-INK, MUTED = "#141414", "#555555"
+    def finish_edit(self, replace=False):
+        with self.condition:
+            if replace:
+                self.stopped = True
+            self.editing = False
+            self.condition.notify_all()
+
+    def stop(self):
+        with self.condition:
+            self.stopped = True
+            if self.status in ("waiting", "retrying"):
+                self.status = "cancelled"
+            self.condition.notify_all()
+
+    def wait_to_send(self):
+        with self.condition:
+            while not self.stopped:
+                remaining = self.target_ts - time.time()
+                if self.editing:
+                    self.condition.wait()
+                elif remaining > 0:
+                    self.condition.wait(min(1, remaining))
+                else:
+                    self.status = "sending"
+                    return True
+            return False
+
+
+MUTED = "#555555"
 PRIMARY, GREEN, RED = "#123b6a", "#176533", "#ae2215"
 FINAL = {"done", "failed", "cancelled"}
 STATE_LOCK = threading.Lock()
@@ -453,9 +493,8 @@ class CodexAutoResumeApp:
         self.lang = self.system_lang if self.preference == "auto" else self.preference
         self.tasks = {}
         self.task_counter = 0
-        self.history = deque(maxlen=300)
         self.events = queue.SimpleQueue()
-        self.dialog = self.log_window = None
+        self.dialog = self.editing_task = None
         self.accounts, self.all_threads, self.filtered_threads = [], [], []
         self.last_account = self.last_thread = None
         self.cli_state = "waiting_cli"
@@ -556,14 +595,10 @@ class CodexAutoResumeApp:
         toolbar = ttk.Frame(self.root)
         toolbar.pack(fill="x", padx=p(7), pady=(p(7), p(3)))
         self.new_btn = self._button(toolbar, "new", self._new_task, "Action.TButton")
-        self.view_btn = self._button(toolbar, "view", self._details)
         self.cancel_btn = self._button(toolbar, "cancel", self.cancel_selected_task)
         self.clear_btn = self._button(toolbar, "clear", self.clear_finished_tasks)
-        for button in (self.new_btn, self.view_btn, self.cancel_btn, self.clear_btn):
+        for button in (self.new_btn, self.cancel_btn, self.clear_btn):
             button.pack(side="left", padx=p(2))
-        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=p(6))
-        self._button(toolbar, "log", self._open_log).pack(side="left", padx=p(2))
-        self._button(toolbar, "options", self._settings).pack(side="left", padx=p(2))
         for key in ("en", "zh", "auto"):
             button = ttk.Radiobutton(toolbar, variable=self.language_var, value=key,
                                      command=self._language_changed)
@@ -626,9 +661,6 @@ class CodexAutoResumeApp:
         self.q_tree.localize(self.t)
         self._render_cli()
         self._render_queue()
-        if self.log_window:
-            self.log_window.title(self.t("log"))
-            self._render_log()
 
     def _show_mode(self):
         if not self.dialog:
@@ -688,13 +720,16 @@ class CodexAutoResumeApp:
         stamp, error = self._time()
         if not self._selected_thread():
             error = "select"
+        elif self.editing_task and self.last_account and not self._selected_account():
+            error = "choose_account"
         color = MUTED if error in ("select", "detecting") else RED
         self.dialog_time.configure(text=self.t(error) if error else self.t("sending_at", fmt_ts(stamp)),
                                    foreground=color if error else PRIMARY)
         self.add_btn.configure(state="disabled" if error else "normal")
-        self.now_btn.configure(state="normal" if self._selected_thread() else "disabled")
+        if not self.editing_task:
+            self.now_btn.configure(state="normal" if self._selected_thread() else "disabled")
 
-    def _window(self, title, width, height, modal=True):
+    def _window(self, title, width, height):
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.title(title)
@@ -705,50 +740,42 @@ class CodexAutoResumeApp:
         win.minsize(w, h)
         win.transient(self.root)
         win.deiconify()
-        if modal:
-            win.grab_set()
-        win.bind("<Escape>", lambda _: win.destroy())
+        win.grab_set()
         return win
 
-    def _settings(self):
-        win = self._window(self.t("options"), 455, 230)
-        box = ttk.Frame(win)
-        box.pack(fill="both", expand=True, padx=self.p(22), pady=self.p(20))
-        selected = tk.BooleanVar(value=self.only_selected_var.get())
-        ttk.Checkbutton(box, text=self.t("scope"), variable=selected).pack(anchor="w", pady=(0, self.p(9)))
-        fields = []
-        for key, setting, start, end in (("retries", "max_retries", 0, 5),
-                                        ("interval", "retry_delay_seconds", 5, 300)):
-            row = ttk.Frame(box)
-            row.pack(fill="x", pady=self.p(5))
-            self._label(row, key).pack(side="left")
-            var = tk.StringVar(value=str(self.cfg[setting]))
-            ttk.Spinbox(row, textvariable=var, width=5, from_=start, to=end).pack(side="right")
-            fields.append(var)
+    def can_edit_selected(self):
+        task = self._selected_task()
+        return task is not None and task.status != "sending" and not self.dialog
 
-        def save():
-            try:
-                retries, delay = [int(v.get()) for v in fields]
-                if not (0 <= retries <= 5 and 5 <= delay <= 300):
-                    raise ValueError
-            except ValueError:
-                messagebox.showwarning(self.t("options"), self.t("invalid_options"), parent=win)
-                return
-            self.only_selected_var.set(selected.get())
-            self.cfg.update(max_retries=retries, retry_delay_seconds=delay)
-            win.destroy()
+    def edit_selected_task(self, event=None):
+        if self.can_edit_selected():
+            self._new_task(self._selected_task())
 
-        actions = ttk.Frame(box)
-        actions.pack(side="bottom", fill="x")
-        self._button(actions, "save", save, "Action.TButton").pack(side="right")
-        self._button(actions, "back", win.destroy).pack(side="right", padx=self.p(10))
-
-    def _new_task(self):
+    def _new_task(self, task=None):
         if self.dialog:
             self.dialog.lift()
             return
+        if task and not task.start_edit():
+            return
+        self.editing_task = task
+        self.saved_selection = self.last_account, self.last_thread
+        if task:
+            self.last_account = task.account_key
+            self.last_thread = task.thread["id"]
+        self.buffer_var.set(str(task.buffer_seconds if task else self.cfg["buffer_seconds"]))
+        self.only_selected_var.set(task.only_selected if task else self.cfg["only_selected_session"])
+        self.retries = tk.StringVar(value=task.max_retries if task else self.cfg["max_retries"])
+        self.retry_delay = tk.StringVar(value=task.retry_delay if task else self.cfg["retry_delay_seconds"])
+        self.mode.set("custom" if task else "reset")
+        self._preset(0, 5)
+        # Editing a message must not restart its countdown or recompute a quota reset.
+        when = datetime.datetime.fromtimestamp(task.target_ts if task else time.time() + 600)
+        self.date.set(when.date().isoformat())
+        for var, value in zip(self.clock, when.strftime("%H %M %S").split()):
+            var.set(value)
         p = self.p
-        win = self.dialog = self._window(self.t("new_title"), 778, 600)
+        title = self.t("edit_title", task.task_id) if task else self.t("new_title")
+        win = self.dialog = self._window(title, 778, 620)
         win.protocol("WM_DELETE_WINDOW", self._close_dialog)
         win.bind("<Escape>", lambda _: self._close_dialog())
         panel = ttk.Frame(win, padding=p(9))
@@ -757,10 +784,12 @@ class CodexAutoResumeApp:
         footer = ttk.Frame(panel)
         footer.pack(side="bottom", fill="x", pady=(p(7), 0))
         self._button(footer, "back", self._close_dialog).pack(side="right")
-        self.add_btn = self._button(footer, "queue_add", self.add_task_to_queue, "Action.TButton")
+        action = "queue_add" if not task else ("requeue" if task.status in FINAL else "save")
+        self.add_btn = self._button(footer, action, self.add_task_to_queue, "Action.TButton")
         self.add_btn.pack(side="right", padx=p(6))
-        self.now_btn = self._button(footer, "now", self.send_now)
-        self.now_btn.pack(side="right")
+        if not task:
+            self.now_btn = self._button(footer, "now", self.send_now)
+            self.now_btn.pack(side="right")
         self.dialog_time = self._label(footer, font=self.bold)
         self.dialog_time.pack(side="left")
 
@@ -769,13 +798,22 @@ class CodexAutoResumeApp:
             frame.pack(side=side, fill="both" if side == "top" else "x", expand=side == "top")
             return frame
 
+        options = section("options", "bottom")
+        self.scope_check = ttk.Checkbutton(options, text=self.t("scope"), variable=self.only_selected_var,
+                                           command=self.on_selection_change)
+        self.scope_check.pack(side="left")
+        for key, var, start, end in (("interval", self.retry_delay, 5, 300), ("retries", self.retries, 0, 5)):
+            ttk.Spinbox(options, textvariable=var, from_=start, to=end, width=4).pack(side="right")
+            self._label(options, key).pack(side="right", padx=(p(12), p(4)))
+
         message_box = section("write", "bottom")
         self._button(message_box, "reset_prompt", self._default_message).pack(side="right", padx=(p(7), 0))
         self.message = tk.Text(message_box, width=1, height=3, font=self.body, wrap="word", undo=True,
                                padx=p(5), pady=p(3), relief="sunken", borderwidth=2)
         self.message.pack(fill="x", expand=True)
-        self.custom_message = self.cfg["text"] is not None
-        self.message.insert("1.0", self.cfg["text"] if self.custom_message else self.t("default"))
+        initial = task.text if task else self.cfg["text"]
+        self.custom_message = initial is not None
+        self.message.insert("1.0", initial if self.custom_message else self.t("default"))
         self.message.edit_modified(False)
 
         plan = section("plan", "bottom")
@@ -817,6 +855,7 @@ class CodexAutoResumeApp:
         self.selected_id = None
         self.accounts, self.all_threads, self.filtered_threads = [], [], []
         self._show_mode()
+        self._render_queue()
         self.refresh_data()
         search.focus_set()
 
@@ -827,14 +866,24 @@ class CodexAutoResumeApp:
             self.root.after_cancel(self.scan_timer)
             self.scan_timer = None
 
-    def _close_dialog(self):
+    def _close_dialog(self, saved=False):
         if self.dialog:
+            task = self.editing_task
+            if task:
+                if not saved and task.status not in FINAL and task.target_ts <= time.time():
+                    if not messagebox.askyesno(self.t("edit"), self.t("overdue"), parent=self.dialog):
+                        return
+                task.finish_edit(replace=saved)
+                self.editing_task = None
+            if not saved or task:
+                self.last_account, self.last_thread = self.saved_selection
             self.data_version += 1
             self._cancel_scan()
             self.checking = False
             self.reset_info = self.selected_id = None
             self.dialog.destroy()
             self.dialog = None
+            self._render_queue()
 
     def refresh_data(self):
         self.data_version += 1
@@ -849,9 +898,12 @@ class CodexAutoResumeApp:
                 return
             self.refresh.configure(state="normal")
             if isinstance(result, Exception):
-                self.log("error", str(result))
+                messagebox.showerror(self.t("warning"), self.t("error", str(result)), parent=self.dialog)
                 result = ([], [])
             self.accounts, self.all_threads = result
+            task = self.editing_task
+            if task and not any(th["id"] == task.thread["id"] for th in self.all_threads):
+                self.all_threads = [task.thread, *self.all_threads]
             labels = []
             selected = 0
             for i, account in enumerate(self.accounts):
@@ -860,12 +912,13 @@ class CodexAutoResumeApp:
                 if account["is_live"]:
                     selected = i
             self.acc_combo["values"] = labels
-            if labels:
+            if task and self.last_account and not any(a["key"] == self.last_account for a in self.accounts):
+                self.acc_combo.set(self.t("choose_account"))
+            elif labels:
                 self.acc_combo.current(next((i for i, a in enumerate(self.accounts)
                                              if a["key"] == self.last_account), selected))
             else:
                 self.acc_combo.set(self.t("no_account"))
-            self.log("loaded", len(self.accounts), len(self.all_threads))
             self._apply_thread_filter()
         self._background(lambda: (load_accounts(), load_recent_threads()), loaded)
 
@@ -912,7 +965,10 @@ class CodexAutoResumeApp:
         self.reset_info = None
         self.checking = False
         account, thread = self._selected_account(), self._selected_thread()
-        self.last_account = account["key"] if account else None
+        if account:
+            self.last_account = account["key"]
+        elif not self.editing_task:
+            self.last_account = None
         if not thread:
             self.selected_id = None
             self.id_label.configure(text="")
@@ -944,7 +1000,7 @@ class CodexAutoResumeApp:
             if version == self.scan_version and self.dialog:
                 self.checking = False
                 if isinstance(info, Exception):
-                    self.log("error", str(info))
+                    messagebox.showerror(self.t("warning"), self.t("error", str(info)), parent=self.dialog)
                 else:
                     self.reset_info = info
                 self._update_detection_label(thread)
@@ -959,6 +1015,8 @@ class CodexAutoResumeApp:
     def _update_detection_label(self, thread):
         busy = is_thread_locked(thread["id"])
         parts = [self.t("busy" if busy else "free")]
+        if self.editing_task and self.editing_task.status not in FINAL:
+            parts.append(self.t("paused"))
         if self.mode.get() == "timer":
             parts.append(self.t("starts"))
         if self.reset_info:
@@ -976,7 +1034,15 @@ class CodexAutoResumeApp:
     def _enqueue(self, immediate):
         thread = self._selected_thread()
         account = self._selected_account()
-        if not thread:
+        old = self.editing_task
+        if not thread or (old and (immediate or (self.last_account and not account))):
+            return
+        try:
+            retries, delay = int(self.retries.get()), int(self.retry_delay.get())
+            if not (0 <= retries <= 5 and 5 <= delay <= 300):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(self.t("options"), self.t("invalid_options"), parent=self.dialog)
             return
         if not self.message.get("1.0", "end-1c").strip():
             messagebox.showwarning(self.t("warning"), self.t("no_text"), parent=self.dialog)
@@ -998,16 +1064,30 @@ class CodexAutoResumeApp:
             self._preview()
             return
         text = self.message.get("1.0", "end-1c").strip()
-        self.cfg["text"] = text if self.custom_message or self.message.edit_modified() else None
         email = account["email"] if account else "—"
-        self.task_counter += 1
-        tid = str(self.task_counter)
-        task = ScheduledTask(tid, email, thread, text, stamp,
-                             self.cfg["max_retries"], self.cfg["retry_delay_seconds"])
+        if old:
+            tid = old.task_id
+            if self.mode.get() == "custom" and stamp == int(old.target_ts):
+                stamp = old.target_ts
+        else:
+            self.task_counter += 1
+            tid = str(self.task_counter)
+        buffer = old.buffer_seconds if old else self.cfg["buffer_seconds"]
+        try:
+            value = int(self.buffer_var.get())
+            if 0 <= value <= 600:
+                buffer = value
+        except ValueError:
+            pass
+        task = ScheduledTask(tid, email, thread, text, stamp, retries, delay,
+                             account_key=account["key"] if account else None,
+                             only_selected=self.only_selected_var.get(), buffer_seconds=buffer)
+        if not old:
+            self.cfg.update(text=text if self.custom_message or self.message.edit_modified() else None,
+                            max_retries=retries, retry_delay_seconds=delay,
+                            only_selected_session=task.only_selected, buffer_seconds=buffer)
         self.tasks[tid] = task
-        self.log("queued", tid, fmt_ts(stamp), email, thread["id"], text)
-        self._close_dialog()
-        self._render_queue()
+        self._close_dialog(saved=True)
         self.q_tree.select(tid)
         self.q_tree.body.focus_set()
         threading.Thread(target=self._run_task_worker, args=(task,), daemon=True).start()
@@ -1018,9 +1098,7 @@ class CodexAutoResumeApp:
     def cancel_selected_task(self):
         task = self._selected_task()
         if task and task.status in ("waiting", "retrying"):
-            task.stop_event.set()
-            task.status = "cancelled"
-            self.log("cancelled_log", task.task_id)
+            task.stop()
             self._render_queue()
 
     def clear_finished_tasks(self):
@@ -1031,7 +1109,6 @@ class CodexAutoResumeApp:
 
     def _queue_buttons(self):
         task = self._selected_task()
-        self.view_btn.configure(state="normal" if task else "disabled")
         can_cancel = task and task.status in ("waiting", "retrying")
         self.cancel_btn.configure(state="normal" if can_cancel else "disabled")
         self.clear_btn.configure(state="normal" if any(t.status in FINAL for t in self.tasks.values())
@@ -1055,7 +1132,7 @@ class CodexAutoResumeApp:
                 message=task.summary,
                 scheduled=fmt_ts(task.target_ts),
                 account=task.account_email,
-                status=self.t(status),
+                status=self.t("editing" if task.editing and active else status),
                 lock=self.t("busy" if busy else "free") if active else "",
                 active=active, urgent=waiting and seconds <= 60,
                 warning=busy or status == "failed",
@@ -1073,68 +1150,9 @@ class CodexAutoResumeApp:
                 self._update_detection_label(self._selected_thread())
         self.tick_id = self.root.after(1000, self._tick)
 
-    def _details(self, event=None):
-        task = self._selected_task()
-        if not task:
-            return
-        th = task.thread
-        title = self.t("details", task.task_id)
-        lines = [("status", self.t(task.status)), ("target", fmt_ts(task.target_ts)),
-                 ("account", task.account_email), ("session", th["title"]),
-                 ("id", th["id"]), ("folder", th["cwd"]), ("prompt", task.text)]
-        win = self._window(title, 560, 356)
-        box = tk.Text(win, wrap="word", font=self.body, fg=INK, relief="flat",
-                      padx=self.p(20), pady=self.p(20), bg="white")
-        box.pack(fill="both", expand=True)
-        box.insert("end", "\n\n".join(f"{self.t(k)}    {v}" for k, v in lines))
-        box.configure(state="disabled")
-
-    def log(self, key, *args):
-        ts = datetime.datetime.now().strftime("%H:%M:%S")
-        self.events.put((self._append_log, ((ts, key, args),)))
-
-    def _append_log(self, record):
-        full = len(self.history) == self.history.maxlen
-        self.history.append(record)
-        if self.log_window:
-            self._render_log(None if full else record)
-
-    def _open_log(self):
-        if self.log_window:
-            self.log_window.lift()
-            return
-        win = self.log_window = self._window(self.t("log"), 720, 420, modal=False)
-
-        def close():
-            self.log_window = None
-            win.destroy()
-
-        win.protocol("WM_DELETE_WINDOW", close)
-        win.bind("<Escape>", lambda _: close())
-        self.log_box = tk.Text(win, wrap="word", font=self.small, fg=INK, bg="white", bd=0,
-                               padx=self.p(16), pady=self.p(16), spacing1=self.p(5))
-        scroll = ttk.Scrollbar(win, command=self.log_box.yview)
-        self.log_box.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.log_box.pack(fill="both", expand=True)
-        self._render_log()
-
-    def _render_log(self, record=None):
-        self.log_box.configure(state="normal")
-        if record is None:
-            self.log_box.delete("1.0", "end")
-        for ts, key, args in ([record] if record else self.history):
-            self.log_box.insert("end", f"[{ts}]  {self.t(key, *args)}\n")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
-
     def _cli_checked(self, path):
         self.cli_state = "ready" if path and not isinstance(path, Exception) else "missing"
         self._render_cli()
-        if self.cli_state == "ready":
-            self.log("raw", f"codex={path}")
-        else:
-            self.log("missing")
 
     def _render_cli(self):
         self.install_btn.pack_forget()
@@ -1168,7 +1186,6 @@ class CodexAutoResumeApp:
     def _install(self, name, cmd, admin):
         self.installing = name
         self._render_cli()
-        self.log("start_cmd", " ".join(cmd))
 
         def run():
             if admin:
@@ -1176,7 +1193,6 @@ class CodexAutoResumeApp:
             result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
             if name == "Codex CLI" and result.returncode and any(
                     s in result.stderr.lower() for s in ("eacces", "eperm", "permission denied")):
-                self.log("admin")
                 return run_command_elevated(cmd, self.lang)
             return result.returncode, result.stdout, result.stderr
 
@@ -1184,25 +1200,20 @@ class CodexAutoResumeApp:
             self.installing = None
             if isinstance(result, Exception):
                 result = (-1, "", str(result))
-            rc, out, err = result
-            if out.strip():
-                self.log("raw", out.strip()[:400])
+            rc, _, err = result
             if rc:
                 self.cli_state = "install_error"
-                self.log("exit", rc, err[:400])
                 messagebox.showerror(self.t("install_error"), self.t("exit", rc, err[:400]), parent=self.root)
             elif name == "Node.js" and shutil.which("npm"):
                 self.install_codex_cli()
                 return
             elif name == "Codex CLI" and find_codex_executable():
                 self.cli_state = "ready"
-                self.log("installed")
                 send_desktop_notification(self.t("app"), self.t("installed"))
                 messagebox.showinfo(self.t("installed"), find_codex_executable(), parent=self.root)
             else:
                 self.cli_state = "restart"
                 binary = "npm" if name == "Node.js" else "codex"
-                self.log("path_help", binary)
                 messagebox.showinfo(self.t("restart"), self.t("path_help", binary), parent=self.root)
             self._render_cli()
         self._background(run, done)
@@ -1214,37 +1225,24 @@ class CodexAutoResumeApp:
 
         def finish(status, key, *args):
             task.status = status
-            self.log(key, *args)
             send_desktop_notification(self.t("app") + " · " + self.t(status), self.t(key, *args))
 
         for attempt in range(1, task.max_retries + 2):
-            while not task.stop_event.is_set():
-                remaining = task.target_ts - time.time()
-                if remaining <= 0:
-                    break
-                task.stop_event.wait(min(remaining, 1))
-            if task.stop_event.is_set():
+            if not task.wait_to_send():
                 return
-            task.status = "sending"
             codex = find_codex_executable()
             if not codex:
                 finish("failed", "cli_lost", tid)
                 return
-            if is_thread_locked(thread["id"]):
-                self.log("still_busy", tid, thread["id"])
-            self.log("attempt", tid, attempt, thread["id"], task.text)
             try:
                 result = subprocess.run(
                     [codex, "exec", "resume", thread["id"], task.text],
                     cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                 )
-            except OSError as exc:
-                self.log("error", str(exc))
-            else:
-                tail = "\n".join(result.stdout.strip().splitlines()[-4:])
-                if tail:
-                    self.log("output", tid, tail[:400])
+            except OSError:
+                result = None
+            if result is not None:
                 if result.returncode == 0:
                     finish("done", "sent", tid, short_id)
                     # A history write failure must never resend a successful message.
@@ -1254,18 +1252,17 @@ class CodexAutoResumeApp:
                             state[task.state_key] = int(time.time())
                             save_run_state(state)
                     except (OSError, TypeError) as exc:
-                        self.log("state_error", str(exc))
+                        send_desktop_notification(self.t("app"), self.t("state_error", str(exc)))
                     return
                 error = result.stderr.strip()
-                self.log("exit", result.returncode, error[:300])
                 if "already has an active writer" in error or "thread-store conflict" in error:
                     finish("failed", "conflict", short_id)
                     return
             if attempt <= task.max_retries:
-                task.target_ts = time.time() + task.retry_delay
-                task.status = "retrying"
-                self.log("retry", tid, task.retry_delay)
-        if not task.stop_event.is_set():
+                with task.condition:
+                    task.target_ts = time.time() + task.retry_delay
+                    task.status = "retrying"
+        if not task.stopped:
             finish("failed", "exhausted", tid, task.max_retries + 1)
 
     def _on_close(self):
@@ -1274,18 +1271,11 @@ class CodexAutoResumeApp:
         self._cancel_scan()
         self.cfg.update(
             language=self.preference,
-            only_selected_session=self.only_selected_var.get(),
             geometry=self.root.geometry(),
         )
-        try:
-            delay = int(self.buffer_var.get())
-            if 0 <= delay <= 600:
-                self.cfg["buffer_seconds"] = delay
-        except ValueError:
-            pass
         save_config(self.cfg)
         for task in self.tasks.values():
-            task.stop_event.set()
+            task.stop()
         self.root.destroy()
 
 

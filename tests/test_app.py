@@ -66,7 +66,6 @@ class SchedulingTests(unittest.TestCase):
     def test_success_never_retried_after_write_error(self):
         app = object.__new__(gui.CodexAutoResumeApp)
         app.lang = "zh"
-        app.log = lambda *args: None
         task = gui.ScheduledTask("1", "test", {"id": "fake", "cwd": "."}, "Hello", 0, 1, 0)
         with patch.object(gui, "find_codex_executable", return_value="codex"), \
              patch.object(gui, "load_run_state", return_value={}), \
@@ -77,6 +76,22 @@ class SchedulingTests(unittest.TestCase):
             app._run_task_worker(task)
             run.assert_called_once()
             self.assertEqual(task.status, "done")
+
+
+    def test_edit_blocks_dispatch_and_never_sends_replaced_task(self):
+        for replace in (True, False):
+            task = gui.ScheduledTask("1", "test", {"id": "test"}, "old", 0, 1, 20)
+            self.assertTrue(task.start_edit())
+            result = []
+            worker = threading.Thread(target=lambda: result.append(task.wait_to_send()), daemon=True)
+            worker.start()
+            worker.join(.03)
+            self.assertTrue(worker.is_alive())
+            task.finish_edit(replace=replace)
+            worker.join(2)
+            self.assertEqual(result, [not replace])
+            if not replace:
+                self.assertFalse(task.start_edit())
 
 
 @unittest.skipIf(sys.platform.startswith("linux") and not os.getenv("DISPLAY"), "Run with xvfb-run")
@@ -119,7 +134,6 @@ class UITests(unittest.TestCase):
     def test_language_and_queue(self):
         app = self.app
         self.assertIsNone(app.dialog)
-        self.assertIsNone(app.log_window)
         app.new_btn.invoke()
         self.assertEqual(app.message.get("1.0", "end-1c"), "继续")
         app._close_dialog()
@@ -143,15 +157,12 @@ class UITests(unittest.TestCase):
         self.assertEqual(app.message.get("1.0", "end-1c"), "Continue testing")
         app._close_dialog()
         app.cancel_selected_task()
-        app._open_log()
         self.language("en")
-        self.wait_until(lambda: "Cancelled" in app.log_box.get("1.0", "end"))
+        self.assertEqual(app.q_tree.rows[0].status, "Cancelled")
         app.clear_finished_tasks()
         self.assertFalse(app.tasks)
         self.assertEqual(app.lang, "en")
-        app._settings()
-        self.root.update()
-        self.root.grab_current().destroy()
+
 
     def test_stale_result_and_missing_reset(self):
         app = self.app
@@ -232,3 +243,134 @@ class UITests(unittest.TestCase):
         app._new_task()
         self.assertEqual(app.message.get("1.0", "end-1c"), "继续")
         app._close_dialog()
+
+    def add_timer(self, name):
+        app = self.app
+        app._new_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.search_var.set(name)
+        app.mode.set("timer")
+        app._show_mode()
+        app.retries.set("2")
+        app.retry_delay.set("45")
+        app.only_selected_var.set(True)
+        app.message.insert("end", name)
+        app.add_btn.invoke()
+        return app._selected_task()
+
+    def test_context_menu_enters_correct_row_and_updates_in_place(self):
+        app = self.app
+        first = self.add_timer("alpha")
+        second = self.add_timer("beta")
+        self.root.update()
+        table = app.q_tree
+        with patch.object(table.menu, "tk_popup") as popup:
+            table.body.event_generate("<Button-3>", x=10, y=8)
+            self.root.update()
+            popup.assert_called_once()
+            self.assertEqual(table.selected, first.task_id)
+            self.assertEqual(table.menu.entrycget(0, "label"), "编辑任务")
+        table.menu.invoke(0)
+        self.wait_until(lambda: app._selected_thread())
+        self.assertTrue(first.editing)
+        self.assertEqual(app._selected_thread()["id"], "alpha")
+        self.assertEqual(app.message.get("1.0", "end-1c"), "继续alpha")
+        self.assertEqual(app.retries.get(), "2")
+        self.assertEqual(app.retry_delay.get(), "45")
+        self.assertTrue(app.only_selected_var.get())
+        app.search_var.set("beta")
+        app.message.insert("end", "\nEdited")
+        app.retry_delay.set("21")
+        app.add_btn.invoke()
+        new = app.tasks[first.task_id]
+        self.assertEqual(new.target_ts, first.target_ts)
+        self.assertTrue(first.stopped)
+        self.assertEqual(len(app.tasks), 2)
+        self.assertIs(second, app.tasks[second.task_id])
+        self.assertEqual(new.retry_delay, 21)
+        self.assertEqual(second.retry_delay, 45)
+        self.assertEqual(new.thread["id"], "beta")
+        self.assertEqual(new.text, "继续alpha\nEdited")
+
+    def test_edit_cancel_and_requeue(self):
+        app = self.app
+        task = self.add_timer("beta")
+        self.language("en")
+        self.assertEqual(app.q_tree.menu.entrycget(0, "label"), "Edit task")
+        app.edit_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.message.insert("end", " changed")
+        app.retry_delay.set("55")
+        app._close_dialog()
+        self.assertIs(app.tasks["1"], task)
+        self.assertFalse(task.stopped or task.editing)
+        self.assertEqual(task.text, "继续beta")
+        self.assertEqual(app.cfg["retry_delay_seconds"], 45)
+        app.cancel_selected_task()
+        app.edit_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        self.assertEqual(app.add_btn.cget("text"), "Requeue")
+        app.mode.set("timer")
+        app._show_mode()
+        app._preset(1, 0)
+        app.add_btn.invoke()
+        self.assertEqual(len(app.tasks), 1)
+        self.assertGreater(app.tasks["1"].target_ts, time.time() + 3500)
+
+    def test_edit_settings_validation_and_dispatch_guard(self):
+        app = self.app
+        task = self.add_timer("alpha")
+        app.edit_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        app.retries.set("999")
+        with patch.object(gui.messagebox, "showwarning") as warn:
+            app.add_btn.invoke()
+            warn.assert_called_once()
+        self.assertTrue(task.editing)
+        with task.condition:
+            task.target_ts = 0
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as ask:
+            app._close_dialog()
+            ask.assert_called_once()
+        self.assertTrue(task.editing)
+        task.stop()
+        app._close_dialog()
+        task.status = "sending"
+        app.edit_selected_task()
+        self.assertIsNone(app.dialog)
+
+    def test_edit_preserves_session_outside_recent_list_and_missing_account(self):
+        app = self.app
+        accounts = [dict(key="a", email="example@test", is_live=True, plan_type="plus", source="auth.json")]
+        with patch.object(gui, "load_accounts", return_value=accounts):
+            task = self.add_timer("beta")
+        self.threads.pop()
+        app.edit_selected_task()
+        self.wait_until(lambda: app._selected_thread())
+        self.assertEqual(app._selected_thread()["id"], "beta")
+        self.assertTrue(app.add_btn.instate(["disabled"]))
+        self.assertEqual(task.account_key, "a")
+        app._close_dialog()
+
+    def test_only_replacement_reaches_cli_when_old_deadline_passes(self):
+        app = self.app
+        with patch.object(gui, "load_run_state", return_value={}), \
+             patch.object(gui, "save_run_state"), patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            original = self.add_timer("alpha")
+            app.edit_selected_task()
+            with original.condition:
+                original.target_ts = time.time() - 1
+                original.condition.notify_all()
+            self.wait_until(lambda: app._selected_thread())
+            run.assert_not_called()
+            app.mode.set("timer")
+            app._show_mode()
+            app._preset(0, 0)
+            app.timer[2].set("1")
+            app.message.delete("1.0", "end")
+            app.message.insert("1.0", "new message")
+            app.add_btn.invoke()
+            self.wait_until(lambda: app.tasks["1"].status == "done")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "alpha", "new message"])
