@@ -80,6 +80,24 @@ class SchedulingTests(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(task.status, "done")
 
+    def test_linux_bundle_restores_system_libraries_for_cli(self):
+        app = object.__new__(gui.CodexAutoResumeApp)
+        app.lang = "en"
+        task = gui.ScheduledTask("1", "test", {"id": "test", "cwd": "."}, "hello", 0, 0, 0)
+        with patch.object(sys, "platform", "linux"), patch.object(sys, "frozen", True, create=True), \
+             patch.dict(os.environ, {"LD_LIBRARY_PATH": "/bundle:/original", "LD_LIBRARY_PATH_ORIG": "/original"}), \
+             patch.object(gui, "find_codex_executable", return_value="codex"), \
+             patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
+            app._run_task_worker(task)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["LD_LIBRARY_PATH"], "/original")
+            self.assertNotIn("LD_LIBRARY_PATH_ORIG", env)
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/bundle:/original")
+            del os.environ["LD_LIBRARY_PATH_ORIG"]
+            self.assertNotIn("LD_LIBRARY_PATH", gui.system_tool_env())
+            sys.frozen = False
+            self.assertIsNone(gui.system_tool_env())
 
     def test_edit_blocks_dispatch_and_never_sends_replaced_task(self):
         for replace in (True, False):
@@ -133,6 +151,23 @@ class UITests(unittest.TestCase):
         self.app.language_var.set(code)
         self.app._language_changed()
         self.root.update()
+
+    def test_poll_only_runs_while_background_work_is_pending(self):
+        app = self.app
+        self.wait_until(lambda: app.poll_id is None)
+        results = []
+        gate = threading.Event()
+        app._background(lambda: gate.wait(3), results.append)
+        app._background(lambda: 1, lambda n: app._background(lambda: n + 1, results.append))
+        try:
+            self.wait_until(lambda: results == [2])
+            self.assertIsNotNone(app.poll_id)
+            self.assertEqual(app.pending_jobs, 1)
+        finally:
+            gate.set()
+        self.wait_until(lambda: app.poll_id is None)
+        self.assertEqual(results, [2, True])
+        self.assertEqual(app.pending_jobs, 0)
 
     def test_language_and_queue(self):
         app = self.app

@@ -73,13 +73,27 @@ def save_config(cfg: dict) -> None:
         pass
 
 
+def system_tool_env():
+    """Keep PyInstaller's Linux libraries out of system tools such as Node and bash."""
+    if not (sys.platform.startswith("linux") and getattr(sys, "frozen", False)):
+        return None
+    env = os.environ.copy()
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original is None:
+        env.pop("LD_LIBRARY_PATH", None)
+    else:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
 def send_desktop_notification(title: str, message: str) -> None:
     """跨平台发送系统桌面通知（无第三方依赖，失败静默忽略）。"""
     try:
         if sys.platform.startswith("linux"):
             notify_send = shutil.which("notify-send")
             if notify_send:
-                subprocess.Popen([notify_send, title, message], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.Popen([notify_send, title, message], env=system_tool_env(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif sys.platform == "darwin":
             script = f'display notification {json.dumps(message, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}'
             subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -354,6 +368,7 @@ def run_command_elevated(cmd: list[str], language="en") -> tuple[int, str, str]:
     if pkexec:
         res = subprocess.run(
             [pkexec, *cmd],
+            env=system_tool_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -498,6 +513,8 @@ class CodexAutoResumeApp:
         self.tasks = {}
         self.task_counter = 0
         self.events = queue.SimpleQueue()
+        self.pending_jobs = 0
+        self.poll_id = None
         self.dialog = self.editing_task = self.source_task = None
         self.accounts, self.all_threads, self.filtered_threads = [], [], []
         self.last_account = self.last_thread = None
@@ -530,7 +547,6 @@ class CodexAutoResumeApp:
         self._language_changed()
         self._tick()
         self._background(find_codex_executable, self._cli_checked)
-        self._poll()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def t(self, key, *args):
@@ -545,18 +561,25 @@ class CodexAutoResumeApp:
                 result = exc
             self.events.put((done, (result,)))
         threading.Thread(target=worker, daemon=True).start()
+        self.pending_jobs += 1
+        if self.poll_id is None:
+            self.poll_id = self.root.after(15, self._poll)
 
     def _poll(self):
+        self.poll_id = None
         for _ in range(50):
             try:
                 callback, args = self.events.get_nowait()
             except queue.Empty:
                 break
+            self.pending_jobs -= 1
             try:
                 callback(*args)
             except Exception:
                 self.root.report_callback_exception(*sys.exc_info())
-        self.poll_id = self.root.after(65, self._poll)
+        # A callback can start another job. Keep at most one timer, and none when idle.
+        if self.pending_jobs and self.poll_id is None:
+            self.poll_id = self.root.after(65, self._poll)
 
     def p(self, size):
         return round(size * self.scale)
@@ -1226,7 +1249,8 @@ class CodexAutoResumeApp:
         def run():
             if admin:
                 return run_command_elevated(cmd, self.lang)
-            result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            result = subprocess.run(cmd, env=system_tool_env(), capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace")
             if name == "Codex CLI" and result.returncode and any(
                     s in result.stderr.lower() for s in ("eacces", "eperm", "permission denied")):
                 return run_command_elevated(cmd, self.lang)
@@ -1273,6 +1297,7 @@ class CodexAutoResumeApp:
             try:
                 result = subprocess.run(
                     [codex, "exec", "resume", thread["id"], task.text],
+                    env=system_tool_env(),
                     cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                 )
@@ -1302,7 +1327,8 @@ class CodexAutoResumeApp:
             finish("failed", "exhausted", tid, task.max_retries + 1)
 
     def _on_close(self):
-        self.root.after_cancel(self.poll_id)
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
         self.root.after_cancel(self.tick_id)
         self._cancel_scan()
         self.cfg.update(
