@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [使用指南](docs/guide.zh.md) · [下载最新版](https://github.com/CLEMENTINE2021/codex-auto-resume/releases/latest)
 
-tibo连续重置，不想浪费半夜起来蹬额度？现在你可以直接睡大觉，codex auto resume帮助你在额度重置后自动继续任务！
+tibo连续重置，半夜起来蹬额度？现在你可以直接睡大觉，codex auto resume帮助你在额度重置后自动继续任务！
 
 Codex 额度重置后，自动向指定会话发送「继续」或自定义消息。也可倒计时或定时发送，支持多账号、多会话并行。
 
