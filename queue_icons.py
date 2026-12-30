@@ -35,7 +35,13 @@ waiting          sending          retrying         editing          done        
 
 def status_icons(master, size):
     """Build one shared image per state at startup, including fractional display scales."""
-    return _read_strip(master, size, _STRIP)
+    icons = _read_strip(master, size, _STRIP)
+    icons["cli_queued"] = icons["waiting"]
+    icons["session_wait"] = icons["waiting"]
+    icons["account_error"] = icons["failed"]
+    icons["provider_error"] = icons["failed"]
+    icons["in_cli"] = _pixel_image(master, size, _TERMINAL.splitlines())
+    return icons
 
 
 def _read_strip(master, size, strip, gap=0):
@@ -107,3 +113,23 @@ def tool_icons(master, p):
     icons["terminal"] = _pixel_image(master, p(24), _TERMINAL.splitlines())
     icons["empty"] = _pixel_image(master, p(60), _TERMINAL.splitlines())
     return icons
+
+
+def checkbox_icons(master, size, gap):
+    strip = """\
+empty          checked        disabled
+DDDDDDDDDDDDDD DDDDDDDDDDDDDD SSSSSSSSSSSSSS
+DKKKKKKKKKKKKA DKKKKKKKKKKKKA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWWWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWWWNWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWWNNWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWNNNWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWNWWWWNNNWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWNNWWNNNWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWNNNNNNWWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWNNNNWWWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWNNWWWWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWWWWWA SAAAAAAAAAAAAS
+DKWWWWWWWWWWWA DKWWWWWWWWWWWA SAAAAAAAAAAAAS
+SAAAAAAAAAAAAA SAAAAAAAAAAAAA SSSSSSSSSSSSSS"""
+    return _read_strip(master, size, strip, gap=gap)

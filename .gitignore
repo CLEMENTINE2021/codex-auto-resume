@@ -8,5 +8,6 @@ build/
 .DS_Store
 Thumbs.db
 auto_resume_config.json
+auto_resume_events.sqlite3*
 auth.json
 codex_oauth_auth.json

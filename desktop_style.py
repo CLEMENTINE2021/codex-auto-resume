@@ -1,9 +1,10 @@
 """Shared Win9x-style chrome using Tk's built-in, keyboard-accessible controls."""
 
+from math import hypot
 import tkinter as tk
 from tkinter import font, ttk
 
-from queue_icons import status_icons, tool_icons
+from queue_icons import checkbox_icons, status_icons, tool_icons
 
 SILVER = "#c0c0c0"
 FACE = "#d6d8dc"
@@ -14,20 +15,50 @@ SELECT = "#154da6"
 GREEN = "#10673e"
 RED = "#ac261b"
 BLUE = "#185bb3"
-STRIPE = "#f3f6fb"
+STRIPE = "#f6f8fb"
 
 
-def _bevel(root, fill, top, left, bottom, right):
-    """A stretchable button face with two single-pixel edges on each side."""
-    # Tk tiles the center and edges. A large solid tile avoids thousands of
-    # tiny drawing operations on X11 when a widget is redrawn.
-    w, h = 32, 22
-    image = tk.PhotoImage(master=root, width=w, height=h)
-    for i, (bright, shadow) in enumerate(((top, right), (left, bottom))):
-        image.put(bright, to=(i, i, w-i, h-i))
-        image.put(shadow, to=(w-i-1, i, w-i, h-i))
-        image.put(shadow, to=(i, h-i-1, w-i, h-i))
-    image.put(fill, to=(2, 2, w-2, h-2))
+def _bevel(root, fill, top, left, bottom, right, *, radius=0, offset=(0, 0)):
+    """Rasterize a small nine-slice tile once. Tk stretches the flat center."""
+    dx, dy = offset
+    w, h = 32 + 2*radius, 22 + 2*radius
+    image = tk.PhotoImage(master=root, width=w+dx, height=h+dy)
+    shade = "#555e6c"
+    colors = {c: tuple(v // 257 for v in root.winfo_rgb(c))
+              for c in (FACE, fill, top, left, bottom, right, shade)}
+
+    def mix(a, b, fraction):
+        if fraction <= 0:
+            return a
+        if fraction >= 1:
+            return b
+        return "#%02x%02x%02x" % tuple(round(u+(v-u)*fraction) for u, v in zip(colors[a], colors[b]))
+
+    def depth(x, y):
+        # Signed distance from the rounded edge, sampled at the pixel center.
+        u, v = min(x, w-1-x), min(y, h-1-y)
+        if min(u, v) < 0:
+            return 0
+        if max(u, v) >= radius:
+            return min(u, v) + 1
+        return radius + .5 - hypot(radius-u-.5, radius-v-.5)
+
+    def pixel(x, y):
+        d = depth(x, y)
+        if d >= 3:
+            return fill
+        light = min(x, y) < min(w-1-x, h-1-y)
+        outer, inner = (top, left) if light else (right, bottom)
+        if d >= 2:
+            return mix(inner, fill, d-2)
+        if d >= 1:
+            return mix(outer, inner, d-1)
+        shadow = depth(x-dx, y-dy) if dx or dy else 0
+        if d <= 0:
+            return mix(FACE, shade, shadow)
+        return mix(shade if shadow > .5 else FACE, outer, d)
+
+    image.put([[pixel(x, y) for x in range(w+dx)] for y in range(h+dy)])
     return image
 
 
@@ -36,6 +67,10 @@ class DesktopStyle:
         root, p = app.root, app.p
         self.icons = tool_icons(root, p)
         self.states = status_icons(root, p(16))
+        # Keep the images alive across picker closes. Tk images must not
+        # be collected by a worker thread while loading the next dialog.
+        self.checkboxes = checkbox_icons(root, p(14), p(6))
+        self.checkboxes["saved"] = self.states["done"]
         for key, state in (("edit", "editing"), ("refresh", "retrying")):
             padded = tk.PhotoImage(master=root, width=p(16)+p(5), height=p(16))
             padded.tk.call(padded, "copy", self.states[state])
@@ -47,8 +82,8 @@ class DesktopStyle:
         root.option_add("*Listbox.foreground", INK)
         root.option_add("*Listbox.selectBackground", SELECT)
         root.option_add("*Listbox.selectForeground", "white")
-        self.title = font.Font(root=root, family=app.body.cget("family"), size=-p(17), weight="bold")
-        self.clock = font.Font(root=root, family=app.families["en"], size=-p(16), weight="bold")
+        self.title = font.Font(root=root, family=app.content_family, size=-p(17), weight="bold")
+        self.clock = font.Font(root=root, family=app.number_family, size=-p(16), weight="bold")
         self.banner = self._banner(root, p)
         self.accent = self._accent(root, p)
         style = ttk.Style(root)
@@ -72,24 +107,31 @@ class DesktopStyle:
                             lightcolor="#848b96", darkcolor="white", bordercolor="#717b89")
             style.map(control, fieldbackground=[("readonly", "white")],
                       bordercolor=[("focus", SELECT)], lightcolor=[("focus", "#96b4e1")])
+        style.map("Account.TCombobox", foreground=[("readonly", INK)],
+                  selectforeground=[("readonly", INK)], selectbackground=[("readonly", "white")])
 
-        # Share the same bevels across controls, keeping the edges sharp at any DPI.
-        self.raised = _bevel(root, FACE, "white", "#e9ebef", "#89919c", "#424a55")
-        self.hover = _bevel(root, "#e5ecfa", "white", "#f6fbff", "#7590bc", "#33486d")
-        self.down = _bevel(root, "#bdc7d4", "#454e5c", "#818a97", "#e0e4ec", "white")
-        self.active = _bevel(root, SELECT, "#092553", "#0c3576", "#759fdf", "white")
-        self.action = _bevel(root, SELECT, "#7caaf0", "#386aba", "#0b357d", "#092757")
-        self.hot = _bevel(root, "#2064c6", "#91bdff", "#417bd4", "#104999", "#092757")
+        # The offset belongs to the tile, so pressing a button never reflows the toolbar.
+        radius = p(4)
+        shadow = (p(1), p(2))
+        self.raised = _bevel(root, FACE, "white", "#e9ebef", "#89919c", "#424a55", radius=radius, offset=shadow)
+        self.hover = _bevel(root, "#e5ecfa", "white", "#f6fbff", "#7590bc", "#33486d", radius=radius, offset=shadow)
+        self.down = _bevel(root, "#bdc7d4", "#454e5c", "#818a97", "#e0e4ec", "white", radius=radius)
+        self.active = _bevel(root, SELECT, "#092553", "#0c3576", "#759fdf", "white", radius=radius)
+        self.action = _bevel(root, SELECT, "#7caaf0", "#386aba", "#0b357d", "#092757", radius=radius, offset=shadow)
+        self.hot = _bevel(root, "#2064c6", "#91bdff", "#417bd4", "#104999", "#092757", radius=radius, offset=shadow)
         self.head = _bevel(root, "#dfe2e7", "white", "#dfe2e7", "#dfe2e7", "#969da8")
+        self.inset = _bevel(root, "#bac2cf", "#555e6c", "#8692a3", "white", "white", radius=radius)
         for name, normal, hovered, pressed in (
             ("TButton", self.raised, self.hover, self.down),
             ("Action.TButton", self.action, self.hot, self.active),
             ("Choice.TRadiobutton", self.raised, self.hover, self.active),
+            ("Language.Choice.TRadiobutton", self.raised, self.hover, self.inset),
         ):
             element = name + ".surface"
             style.element_create(element, "image", normal, ("disabled", self.raised),
-                                 ("pressed", pressed), ("selected", self.active),
-                                 ("active", hovered), border=2, sticky="nsew")
+                                 ("pressed", pressed), ("selected", pressed),
+                                 ("active", hovered), border=radius+max(shadow),
+                                 padding=(2, 2, 2+shadow[0], 2+shadow[1]), sticky="nsew")
             style.layout(name, [(element, {"sticky": "nsew", "children": [
                 ("Button.focus", {"sticky": "nsew", "children": [
                     ("Button.padding", {"sticky": "nsew", "children": [
@@ -98,9 +140,10 @@ class DesktopStyle:
             style.configure(name, padding=(p(9), p(4)), anchor="center", width=0,
                             font=app.emphasis if primary else app.body,
                             foreground="white" if primary else INK, focuscolor="white" if primary else PRIMARY)
-            style.map(name, foreground=[("disabled", "#626b76"), ("selected", "white"),
-                                        ("pressed", "white" if name != "TButton" else INK)],
-                      focuscolor=[("selected", "white")])
+            pressed_ink = "white" if pressed is self.active else INK
+            style.map(name, foreground=[("disabled", "#626b76"), ("selected", pressed_ink),
+                                        ("pressed", pressed_ink)],
+                      focuscolor=[("selected", pressed_ink)])
         style.configure("Small.TButton", padding=(p(6), p(2)), font=app.small)
         style.configure("Language.Choice.TRadiobutton", padding=(p(9), p(3)), font=app.small)
         style.element_create("Column.surface", "image", self.head, border=2, sticky="nsew")

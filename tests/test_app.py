@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import codex_auto_resume_gui as gui
 import i18n
+from test_local_login import sample_login
 
 
 class SchedulingTests(unittest.TestCase):
@@ -22,6 +23,13 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(gui.classic_families(["WenQuanYi Zen Hei Sharp", "Liberation Sans"], "UI"),
                          {"zh": "WenQuanYi Zen Hei Sharp", "en": "Liberation Sans"})
         self.assertEqual(gui.classic_families([], "UI"), {"zh": "UI", "en": "UI"})
+
+    def test_display_fonts_use_installed_sans_and_monospace_faces(self):
+        self.assertEqual(gui.display_families(["宋体", "微软雅黑", "Consolas"], "UI", "Fixed"),
+                         ("微软雅黑", "Consolas"))
+        self.assertEqual(gui.display_families(["Menlo", "PingFang SC"], "UI", "Fixed"),
+                         ("PingFang SC", "Menlo"))
+        self.assertEqual(gui.display_families([], "UI", "Fixed"), ("UI", "Fixed"))
 
     def test_now_uses_current_time(self):
         self.assertEqual(gui.target_time("now", 123.5), (123.5, None))
@@ -85,19 +93,18 @@ class SchedulingTests(unittest.TestCase):
         for used in (None, "", True, -1, "unknown", "nan", "inf"):
             self.assertIsNone(gui.remaining_percent(used))
 
-    def test_success_never_retried_after_write_error(self):
+    def test_success_creates_no_task_log_or_send_history(self):
         app = object.__new__(gui.CodexAutoResumeApp)
         app.lang = "zh"
         task = gui.ScheduledTask("1", "test", {"id": "fake", "cwd": "."}, "Hello", 0, 1, 0)
-        with patch.object(gui, "find_codex_executable", return_value="codex"), \
-             patch.object(gui, "load_run_state", return_value={}), \
-             patch.object(gui, "save_run_state", side_effect=OSError), \
-             patch.object(gui, "is_thread_locked", return_value=False), \
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gui, "CODEX_DIR", tmp), \
+             patch.object(gui, "find_codex_executable", return_value="codex"), \
              patch.object(gui, "send_desktop_notification"), \
-             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             app._run_task_worker(task)
             run.assert_called_once()
             self.assertEqual(task.status, "done")
+            self.assertFalse(list(Path(tmp).iterdir()))
 
     def test_linux_bundle_restores_system_libraries_for_cli(self):
         app = object.__new__(gui.CodexAutoResumeApp)
@@ -127,7 +134,9 @@ class UITests(unittest.TestCase):
         self.config = Path(tmp.name) / "cfg.json"
         self.threads = [dict(id=i, title=i, cwd=".", updated_at=1, rollout_path=i) for i in ("alpha", "beta")]
         for key, value in dict(CONFIG_FILE=self.config, CODEX_DIR=tmp.name,
-                               system_language=lambda: "zh", load_accounts=lambda: [],
+                               system_language=lambda: "zh",
+                               load_accounts=lambda: [dict(key="default", email="Codex CLI", source="default",
+                                                           plan_type="unknown", is_live=True)],
                                load_recent_threads=lambda: self.threads,
                                find_codex_executable=lambda: "fake", is_thread_locked=lambda _: False,
                                detect_next_reset=lambda *args: None).items():
@@ -184,8 +193,11 @@ class UITests(unittest.TestCase):
             self.assertIs(table.emphasis, app.emphasis)
             for face in (app.body, app.small, app.emphasis):
                 self.assertEqual(face.cget("family"), app.families[lang])
-            for face in (table.latin, *table.digits):
-                self.assertEqual(face.cget("family"), app.families["en"])
+            self.assertEqual(table.latin.cget("family"), app.families["en"])
+            for face in (table.queue_time, app.ui.clock, *table.digits):
+                self.assertEqual(face.cget("family"), app.number_family)
+            for face in (table.queue_name, table.queue_text, table.queue_unit, app.ui.title):
+                self.assertEqual(face.cget("family"), app.content_family)
             self.assertGreater(abs(table.digits[0].cget("size")), abs(app.emphasis.cget("size")))
             self.assertEqual(str(table.menu.cget("font")), str(app.body))
             app._new_task()
@@ -306,15 +318,101 @@ class UITests(unittest.TestCase):
         app.mode_buttons["custom"].invoke()
         self.assertEqual(app.add_btn.cget("text"), "Save")
         app.mode_buttons["now"].invoke()
-        with patch.object(gui, "load_run_state", return_value={}), \
-             patch.object(gui, "save_run_state"), patch.object(gui, "send_desktop_notification"), \
+        with patch.object(gui, "send_desktop_notification"), \
              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
             app.add_btn.invoke()
             self.wait_until(lambda: app.tasks["1"].status == "done")
             run.assert_called_once()
-            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "beta", "Continuebeta"])
+            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "beta", "-"])
+            self.assertEqual(run.call_args.kwargs["input"], "Continuebeta")
             self.assertTrue(old.stopped)
             self.assertEqual(len(app.tasks), 1)
+
+    def test_non_git_review_happens_before_queue_and_never_grants_global_trust(self):
+        app = self.app
+        folder = self.config.parent / "test project"
+        folder.mkdir()
+        self.threads[0]["cwd"] = str(folder)
+        app.new_btn.invoke()
+        self.wait_until(app._selected_thread)
+        app.mode_buttons["timer"].invoke()
+        with patch.object(gui.messagebox, "askyesno", side_effect=[False, True]) as review:
+            app.add_btn.invoke()
+            self.assertFalse(app.tasks)
+            self.assertIsNotNone(app.dialog)
+            self.assertIn(str(folder.resolve()), review.call_args.args[1])
+            app.add_btn.invoke()
+        self.assertEqual(app.tasks["1"].project.mode, "approved")
+        self.assertFalse((self.config.parent / "config.toml").exists())
+
+    def test_missing_directory_never_enters_queue(self):
+        app = self.app
+        self.threads[0]["cwd"] = str(self.config.parent / "gone")
+        app.new_btn.invoke()
+        self.wait_until(app._selected_thread)
+        app.mode_buttons["timer"].invoke()
+        with patch.object(gui.messagebox, "showwarning") as warning:
+            app.add_btn.invoke()
+            warning.assert_called_once()
+            self.assertIn("gone", warning.call_args.args[1])
+        self.assertFalse(app.tasks)
+        self.assertIsNotNone(app.dialog)
+
+    def test_open_cli_option_follows_task_and_preserves_background_defaults(self):
+        app = self.app
+        app.new_btn.invoke()
+        self.wait_until(app._selected_thread)
+        app.mode_buttons["timer"].invoke()
+        self.root.update()
+        self.assertFalse(app.open_cli_var.get())
+        self.assertTrue(app.retry_fields.winfo_ismapped())
+        size = app.message.winfo_height()
+        app.retries.set("")
+        app.open_cli_check.invoke()
+        self.root.update()
+        self.assertTrue(app.cli_hint.winfo_ismapped())
+        self.assertFalse(app.retry_fields.winfo_ismapped())
+        self.assertEqual(app.message.winfo_height(), size)
+        app.add_btn.invoke()
+        task = app.tasks["1"]
+        self.assertTrue(task.open_cli)
+        self.assertEqual(task.max_retries, gui.DEFAULT_CONFIG["max_retries"])
+        self.assertEqual(app.queue_row(task, time.time(), {}).status, "cli_queued")
+        app.duplicate_btn.invoke()
+        self.assertTrue(app.open_cli_var.get())
+        app._close_dialog()
+        app.edit_btn.invoke()
+        self.wait_until(app._selected_thread)
+        self.assertTrue(app.open_cli_var.get())
+        app.open_cli_check.invoke()
+        app.add_btn.invoke()
+        self.assertFalse(app.tasks["1"].open_cli)
+        self.assertTrue(app.cfg["open_cli"])
+        self.language("en")
+        app.new_btn.invoke()
+        self.assertTrue(app.open_cli_var.get())
+        self.assertEqual(app.open_cli_check.cget("text"), "Open Codex CLI on send")
+        app._close_dialog()
+
+    def test_send_now_hands_off_once_and_can_clear_the_row(self):
+        app = self.app
+        app.new_btn.invoke()
+        self.wait_until(app._selected_thread)
+        app.mode_buttons["now"].invoke()
+        app.open_cli_check.invoke()
+        with patch.object(gui, "open_cli", return_value=None) as launch, \
+             patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run") as background:
+            app.add_btn.invoke()
+            self.wait_until(lambda: app.tasks["1"].status == "in_cli")
+            task = app.tasks["1"]
+            launch.assert_called_once_with("fake", task.thread, task.text, gui.system_tool_env())
+            background.assert_not_called()
+            app._render_queue()
+            self.assertEqual(app.finished_ids(), ["1"])
+            self.assertEqual(app.q_tree.body.itemcget("status", "text"), app.t("in_cli"))
+            app.remove_finished_task()
+            self.assertFalse(app.tasks)
 
     def test_language_config(self):
         self.language("en")
@@ -524,21 +622,168 @@ class UITests(unittest.TestCase):
 
     def test_edit_preserves_session_outside_recent_list_and_missing_account(self):
         app = self.app
-        accounts = [dict(key="a", email="example@test", is_live=True, plan_type="plus", source="auth.json")]
-        with patch.object(gui, "load_accounts", return_value=accounts):
-            task = self.add_timer("beta")
+        task = self.add_timer("beta")
         self.threads.pop()
-        app.edit_selected_task()
-        self.wait_until(lambda: app._selected_thread())
+        with patch.object(gui, "load_accounts", return_value=[]):
+            app.edit_selected_task()
+            self.wait_until(lambda: not app.pending_jobs)
+            self.assertIsNone(app._selected_account())
+            self.assertIsNone(app._selected_thread())
+            self.assertTrue(app.add_btn.instate(["disabled"]))
+            self.assertFalse(app.acc_combo["values"])
+            self.assertEqual(task.account_key, "default")
+        app.refresh_data()
+        self.wait_until(app._selected_thread)
         self.assertEqual(app._selected_thread()["id"], "beta")
-        self.assertTrue(app.add_btn.instate(["disabled"]))
-        self.assertEqual(task.account_key, "a")
         app._close_dialog()
+
+    def test_account_switch_loads_only_its_sessions_and_pins_home_on_copy_and_edit(self):
+        app = self.app
+        home = self.config.parent / "another profile"
+        home.mkdir()
+        (home / "auth.json").write_text(json.dumps(sample_login("second", workspace="second")))
+        other = dict(self.threads[0], id="private", title="second session")
+        with patch.object(gui, "load_recent_threads", side_effect=lambda **kw: [other] if kw else self.threads), \
+             patch.object(gui, "is_thread_locked", return_value=False), \
+             patch.object(gui.filedialog, "askdirectory", return_value=str(home)):
+            first = self.add_timer("alpha")
+            app._new_task()
+            self.wait_until(app._selected_thread)
+            app._link_home()
+            self.wait_until(lambda: app._selected_thread() == other)
+            self.assertEqual(app.filtered_threads, [other])
+            self.assertEqual(app._selected_account()["home"], str(home.resolve()))
+            app.mode_buttons["timer"].invoke()
+            app.add_btn.invoke()
+            second = app._selected_task()
+            self.assertEqual(second.home, str(home.resolve()))
+            self.assertEqual(second.identity, ("second", "second@example.org"))
+            self.assertIsNone(first.home)
+            self.assertIn(str(home.resolve()), gui.load_config()["account_homes"])
+            for action in (app.duplicate_btn, app.edit_btn):
+                action.invoke()
+                self.wait_until(app._selected_thread)
+                self.assertEqual(app._selected_thread(), other)
+                self.assertEqual(app._selected_account()["home"], second.home)
+                app.acc_combo.current(0)
+                app.acc_combo.event_generate("<<ComboboxSelected>>")
+                self.root.update()
+                self.assertEqual(app.filtered_threads, self.threads)
+                self.assertNotIn(other, app.filtered_threads)
+                app._close_dialog()
+            with patch.object(gui.messagebox, "showwarning") as warn:
+                app._unlink_home(second.home)
+                warn.assert_called_once()
+                self.assertIn(second.home, app.cfg["account_homes"])
+
+    def test_expiring_selection_clears_draft_target_and_reimport_restores_it(self):
+        app = self.app
+        root = self.config.parent.resolve()
+        source = root / "auth.json"
+        source.write_text(json.dumps(sample_login("sam")))
+        info = gui.preview_import(source)
+        home = gui.import_current(root, source, info)
+        app.cfg["account_homes"] = [home]
+        private = dict(self.threads[0], id="private", title="private")
+        with patch.object(gui, "load_recent_threads", side_effect=lambda **kw: [private] if kw else self.threads), \
+             patch.object(gui, "is_thread_locked", return_value=False):
+            app._new_task()
+            self.wait_until(app._selected_thread)
+            app.mode_buttons["timer"].invoke()
+            app.acc_combo.current(1)
+            app.acc_combo.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            self.assertEqual(app._selected_thread(), private)
+            app.message.insert("end", " draft")
+            self.root.after_cancel(app.tick_id)
+            with patch.object(gui.time, "time", return_value=info["expires"]):
+                app._tick()
+                self.assertEqual(len(app.acc_combo["values"]), 1)
+                self.assertNotIn("sam@", app.acc_combo.get())
+                self.assertIsNone(app._selected_account())
+                self.assertIsNone(app._selected_thread())
+                self.assertTrue(app.add_btn.instate(["disabled"]))
+                app.add_task_to_queue()
+                self.assertFalse(app.tasks)
+            source.write_text(json.dumps(sample_login("sam", seconds=7200)))
+            self.assertEqual(gui.import_current(root, source, gui.preview_import(source)), home)
+            app._select_home(home)
+            self.wait_until(app._selected_thread)
+            self.assertEqual(app._selected_thread(), private)
+            self.assertEqual(app._selected_account()["home"], home)
+            self.assertTrue(app.message.get("1.0", "end-1c").endswith(" draft"))
+            self.assertEqual(app.cfg["account_homes"], [home])
+            app.add_btn.invoke()
+            task = app._selected_task()
+            self.assertEqual(task.home, home)
+            (Path(home) / "auth.json").unlink()
+            for action in (app.edit_selected_task, app.duplicate_selected_task):
+                action()
+                self.wait_until(lambda: not app.pending_jobs)
+                self.assertIsNone(app._selected_account())
+                self.assertIsNone(app._selected_thread())
+                self.assertTrue(app.add_btn.instate(["disabled"]))
+                self.assertNotIn("sam@", str(app.acc_combo["values"]))
+                app._close_dialog()
+                self.assertEqual(task.home, home)
+                self.assertEqual(task.thread, private)
+
+    def test_dropdown_rechecks_removed_login_and_does_not_select_another_account(self):
+        app = self.app
+        home = self.config.parent / "separate"
+        home.mkdir()
+        auth = home / "auth.json"
+        auth.write_text(json.dumps(sample_login("alice")))
+        app.cfg["account_homes"] = [str(home)]
+        with patch.object(gui, "load_recent_threads", return_value=self.threads), \
+             patch.object(gui, "is_thread_locked", return_value=False):
+            app._new_task()
+            self.wait_until(app._selected_thread)
+            app.acc_combo.current(1)
+            app.acc_combo.event_generate("<<ComboboxSelected>>")
+            self.root.update()
+            auth.unlink()
+            self.root.tk.call(app.acc_combo.cget("postcommand"))
+            self.assertEqual(len(app.acc_combo["values"]), 1)
+            self.assertIsNone(app._selected_account())
+            self.assertEqual(app.acc_combo.get(), app.t("choose_account"))
+            self.assertFalse(app.filtered_threads)
+            app._close_dialog()
+
+    def test_new_login_and_new_session_use_the_new_directory(self):
+        app = self.app
+        with patch.object(gui, "launch_terminal", return_value=None) as launch, \
+             patch.object(gui, "load_recent_threads", return_value=[]), \
+             patch.object(gui.filedialog, "askdirectory", return_value=str(self.config.parent)):
+            app._new_task()
+            self.wait_until(lambda: app.pending_jobs == 0)
+            app._login_account()
+            self.wait_until(lambda: app.pending_jobs == 0)
+            self.assertIsNone(app._selected_account())
+            self.assertEqual(len(app.accounts), 1)
+            self.assertEqual(app.acc_combo.get(), app.t("login_needed"))
+            self.assertTrue(app.add_btn.instate(["disabled"]))
+            self.assertEqual(launch.call_args.args[2], ["login"])
+            home = app.cfg["account_homes"][0]
+            self.assertEqual(launch.call_args.args[3]["CODEX_HOME"], home)
+            auth = Path(home) / "auth.json"
+            auth.write_text(json.dumps(sample_login("ready")))
+            app.refresh_data()
+            self.wait_until(lambda: app.pending_jobs == 0)
+            self.assertTrue(app._selected_account()["is_live"])
+            app._new_session()
+            self.wait_until(lambda: app.pending_jobs == 0)
+            self.assertEqual(launch.call_args.args[2], ["--no-daemon", "--cd", str(self.config.parent)])
+            self.assertEqual(launch.call_args.args[3]["CODEX_HOME"], home)
+            app._unlink_home(home)
+            self.wait_until(lambda: app.pending_jobs == 0)
+            self.assertTrue(auth.is_file())
+            self.assertNotIn(home, app.cfg["account_homes"])
+            app._close_dialog()
 
     def test_only_replacement_reaches_cli_when_old_deadline_passes(self):
         app = self.app
-        with patch.object(gui, "load_run_state", return_value={}), \
-             patch.object(gui, "save_run_state"), patch.object(gui, "send_desktop_notification"), \
+        with patch.object(gui, "send_desktop_notification"), \
              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
             original = self.add_timer("alpha")
             app.edit_selected_task()
@@ -554,7 +799,72 @@ class UITests(unittest.TestCase):
             app.add_btn.invoke()
             self.wait_until(lambda: app.tasks["1"].status == "done")
             run.assert_called_once()
-            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "alpha", "new message"])
+            self.assertEqual(run.call_args.args[0], ["fake", "exec", "resume", "alpha", "-"])
+            self.assertEqual(run.call_args.kwargs["input"], "new message")
+
+    def test_popup_tracks_pointer_and_releases_grab_on_outside_click_or_escape(self):
+        table = self.app.q_tree
+        if table.tk.call("tk", "windowingsystem") == "aqua":
+            self.skipTest("Uses the native macOS menu")
+        self.add_timer("alpha")
+        self.root.update()
+        menu = table.menu
+        for action in ("outside", "escape", "keyboard", "click"):
+            with self.subTest(action=action), patch.object(self.root, "clipboard_clear"), \
+                    patch.object(self.root, "clipboard_append") as copied:
+                table.body.event_generate("<Button-3>", x=48, y=8)
+                self.root.update()
+                win = menu.popup
+                self.assertEqual(win.grab_current(), win)
+                self.assertEqual(win.winfo_rooty(), table.body.winfo_rooty()+8)
+                self.assertEqual(win.winfo_rootx(), table.body.winfo_rootx()+48)
+                if action == "outside":
+                    win.event_generate("<ButtonPress-1>", x=-20, y=-20)
+                elif action == "escape":
+                    win.event_generate("<Escape>")
+                elif action == "keyboard":
+                    win.event_generate("<Up>")
+                    self.assertEqual(menu.active_row, 4)
+                    win.event_generate("<Up>")
+                    self.assertEqual(menu.active_row, 2)
+                    win.event_generate("<Return>")
+                else:
+                    menu.canvas.event_generate("<ButtonPress-1>", x=20, y=menu.rows[2]+5)
+                    menu.canvas.event_generate("<ButtonRelease-1>", x=20, y=menu.rows[2]+5)
+                self.root.update()
+                self.assertIsNone(win.grab_current())
+                self.assertFalse(win.winfo_ismapped())
+                self.assertEqual(copied.call_count, int(action in ("keyboard", "click")))
+
+    def test_popup_shadow_fits_screen_and_dismisses_without_running_commands(self):
+        table = self.app.q_tree
+        if table.tk.call("tk", "windowingsystem") == "aqua":
+            self.skipTest("Uses the native macOS menu")
+        self.add_timer("alpha")
+        self.root.update()
+        menu = table.menu
+        table.body.event_generate("<Button-3>", x=48, y=8)
+        menu.unpost()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        for side in ("right", "bottom"):
+            with self.subTest(side=side), patch.object(menu, "invoke") as invoke:
+                menu.tk_popup(sw-1, sh-1)
+                self.root.update()
+                win = menu.popup
+                width, height = menu.panel_size
+                self.assertEqual(win.winfo_width(), width + self.app.p(4))
+                self.assertEqual(win.winfo_height(), height + self.app.p(5))
+                self.assertEqual(win.winfo_rootx() + win.winfo_width(), sw)
+                self.assertEqual(win.winfo_rooty() + win.winfo_height(), sh)
+                x, y = (width+1, menu.rows[2]+5) if side == "right" else (20, height+1)
+                menu.canvas.event_generate("<Motion>", x=x, y=y)
+                self.assertIsNone(menu.active_row)
+                menu.canvas.event_generate("<ButtonPress-1>", x=x, y=y)
+                menu.canvas.event_generate("<ButtonRelease-1>", x=x, y=y)
+                self.root.update()
+                invoke.assert_not_called()
+                self.assertFalse(win.winfo_ismapped())
+                self.assertIsNone(win.grab_current())
 
     def test_duplicate_cancel_and_remove_from_context_menu(self):
         app = self.app
@@ -608,6 +918,22 @@ class UITests(unittest.TestCase):
         self.assertEqual(table.menu.entrycget(4, "label"), "移出队列")
         table.menu.invoke(4)
         self.assertFalse(app.tasks)
+
+    def test_failure_reason_available_without_persisting_a_log(self):
+        app = self.app
+        task = self.add_timer("beta")
+        self.assertTrue(app.scheduler.cancel(task))
+        task.status = "failed"
+        task.failure_reason = "cli_auth"
+        app._render_queue()
+        self.root.update()
+        body = app.q_tree.body
+        self.assertEqual(body.itemcget("warning", "text"), app.t("view_error"))
+        with patch.object(gui.messagebox, "showerror") as error:
+            body.event_generate("<Button-1>", x=body.winfo_width()-10, y=10)
+            self.assertIn("登录失效", error.call_args.args[1])
+        self.assertFalse(self.root.bind("<Control-l>"))
+        self.assertFalse(list(self.config.parent.glob("auto_resume_events*")))
 
     def test_bulk_cleanup_only_clears_tasks_finished_before_popup(self):
         app = self.app
@@ -740,7 +1066,10 @@ class UITests(unittest.TestCase):
         with patch.object(gui.time, "time", return_value=now) as clock:
             app._render_queue()
             table.select("1")
-            for tag, key in (("row", "background"), ("session", "foreground"), ("time", "foreground")):
+            self.assertEqual(table.highlight, "#154da6")
+            self.assertEqual(table.highlight_text, "white")
+            for tag, key in (("row", "background"), ("session", "foreground"), ("time", "foreground"),
+                             ("message", "foreground"), ("account", "foreground"), ("status", "foreground")):
                 expected = style.lookup("Treeview", key, ("selected", "focus"))
                 self.assertEqual(self.root.winfo_rgb(canvas.itemcget(tag, "fill")),
                                  self.root.winfo_rgb(expected))
@@ -970,3 +1299,70 @@ class UITests(unittest.TestCase):
             header.event_generate("<ButtonRelease-1>", x=1, y=6)
         self.root.update()
         self.assertNotIn("queue_column_shares", self.app.cfg)
+
+    def test_refresh_cannot_redirect_a_draft_to_another_thread(self):
+        app = self.app
+        app._new_task()
+        self.wait_until(app._selected_thread)
+        app.mode_buttons["timer"].invoke()
+        self.assertEqual(app._selected_thread()["id"], "alpha")
+        app.message.insert("end", " Draft")
+        self.threads.pop(0)
+        app.refresh_data()
+        self.wait_until(lambda: not app.pending_jobs)
+        self.assertIsNone(app._selected_thread())
+        self.assertTrue(app.add_btn.instate(["disabled"]))
+        self.assertTrue(app.message.get("1.0", "end-1c").endswith(" Draft"))
+        self.assertFalse(app.tasks)
+        app.tree.selection_set("0")
+        self.root.update()
+        self.assertEqual(app._selected_thread()["id"], "beta")
+        self.assertFalse(app.add_btn.instate(["disabled"]))
+
+
+class DispatchTests(unittest.TestCase):
+    def test_bad_quota_events_cannot_hide_a_later_valid_reset(self):
+        def row(ts, reset):
+            return json.dumps({"timestamp": ts, "rate_limits": {"limit_id": "codex",
+                               "primary": {"resets_at": reset}}}).encode()
+        records = [row("a", 111), row("b", "oops"), b'{"rate_limits":[],"payload":[1]}',
+                   row("d", 10**50), row(None, 1), row("f", 222), row("f", 333)]
+        self.assertEqual(gui._quota_events(records, "demo", None)["resets_at"], 333)
+
+    def test_expired_reset_does_not_mask_newer_reset_in_same_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("selected", "another", "unrelated")]
+            now = int(time.time())
+            for i, path in enumerate(paths):
+                path.write_text(json.dumps({"timestamp": str(i), "rate_limits": {"limit_id": "codex",
+                    "primary": {"resets_at": now + 100*i - 5}}}))
+            for only, stamp in [(True, now-5), (False, now+95)]:
+                result = gui.detect_next_reset(paths[0], None, only, matched_paths=paths[:2])
+                self.assertEqual(result["resets_at"], stamp)
+
+    def test_missing_project_never_falls_back_to_application_directory(self):
+        app = object.__new__(gui.CodexAutoResumeApp)
+        app.lang = "en"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gui, "find_codex_executable", return_value="codex"), \
+             patch.object(gui, "send_desktop_notification") as notify, patch.object(gui, "open_cli") as launch, \
+             patch.object(subprocess, "run") as send:
+            thread = {"id": "demo", "cwd": str(Path(tmp) / "missing")}
+            for interactive in (True, False):
+                item = gui.ScheduledTask("1", "a", thread, "hi", 0, 2, 5, open_cli=interactive)
+                app._run_task_worker(item)
+                self.assertEqual(item.status, "failed")
+                self.assertIn("project folder", notify.call_args.args[1])
+            launch.assert_not_called()
+            send.assert_not_called()
+
+    def test_background_prompt_is_never_interpreted_as_cli_flags(self):
+        app = object.__new__(gui.CodexAutoResumeApp)
+        app.lang = "en"
+        with patch.object(gui, "find_codex_executable", return_value="codex"), \
+             patch.object(gui, "send_desktop_notification"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            for prompt in ("--help", "-", "--version\n第二行", "继续" * 70000):
+                item = gui.ScheduledTask("1", "a", {"id": "demo", "cwd": "."}, prompt, 0, 0, 5)
+                app._run_task_worker(item)
+                self.assertEqual(run.call_args.args[0], ["codex", "exec", "resume", "demo", "-"])
+                self.assertEqual(run.call_args.kwargs["input"], prompt)

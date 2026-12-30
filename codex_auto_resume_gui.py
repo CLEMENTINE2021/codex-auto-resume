@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Schedule Codex CLI messages with a bilingual Tk desktop interface."""
 
-import base64
 import datetime
 import glob
 import json
@@ -10,18 +9,28 @@ import os
 import pathlib
 import queue
 import shutil
-import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+from collections import Counter
 from functools import lru_cache
-from tkinter import font, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 
+from cc_switch import source_signature, sync_accounts
+from cc_switch_dialog import SwitchDialog
 from desktop_style import DesktopStyle, GREEN, INK, MUTED, PRIMARY, RED, SELECT, STRIPE
 from i18n import system_language, translate
+from interactive_cli import account_env, launch_terminal, open_cli
+from local_login import ImportProblem, identity, import_current, login_info, preview_import, session_owner
+from resume_provider import resume_provider_args
+from project_check import ProjectCheck, check_project, project_args
 from scheduler import ScheduledTask, TaskScheduler
+from send_errors import ERROR_CODES, classify_error, error_text
+from session_history import collect_sessions, other_local_sessions, read_threads, still_owned
+from session_locks import release_writer
 from task_queue import QueueRow, TaskQueue
 
 if os.name == "nt":
@@ -30,12 +39,11 @@ else:
     import fcntl
 
 CC_SWITCH_DIR = os.path.expanduser("~/.cc-switch")
-CODEX_DIR = os.path.expanduser("~/.codex")
+CODEX_DIR = os.path.realpath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
 STATE_DB = os.path.join(CODEX_DIR, "state_5.sqlite")
 AUTH_JSON = os.path.join(CODEX_DIR, "auth.json")
 THREAD_LOCKS_DIR = os.path.join(CODEX_DIR, "thread-writer-locks")
 SESSIONS_GLOB = os.path.join(CODEX_DIR, "sessions", "**", "*.jsonl")
-RUN_STATE_FILE = os.path.join(CODEX_DIR, "auto_resume_state.json")
 CONFIG_FILE = os.path.join(CODEX_DIR, "auto_resume_config.json")
 OAUTH_ACCOUNTS_FILE = os.path.join(CC_SWITCH_DIR, "codex_oauth_auth.json")
 
@@ -45,6 +53,10 @@ DEFAULT_CONFIG = {
     "language": "auto",
     "buffer_seconds": 30,
     "only_selected_session": False,
+    "open_cli": False,
+    "account_homes": [],
+    "sync_cc_switch": False,
+    "switch_excluded": [],
     "max_retries": 1,
     "retry_delay_seconds": 20,
     "geometry": "920x510",
@@ -113,121 +125,94 @@ def send_desktop_notification(title: str, message: str) -> None:
         pass
 
 
-def decode_jwt_payload(token: str) -> dict:
-    if not token or "." not in token:
-        return {}
-    part = token.split(".")[1]
-    part += "=" * (-len(part) % 4)
-    try:
-        return json.loads(base64.urlsafe_b64decode(part).decode("utf-8", errors="ignore"))
-    except Exception:
-        return {}
-
-
 def fmt_ts(ts: int | float) -> str:
     return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def get_live_auth_info() -> dict | None:
-    if not os.path.exists(AUTH_JSON):
-        return None
-    try:
-        with open(AUTH_JSON, encoding="utf-8") as f:
-            data = json.load(f)
-        toks = data.get("tokens") or {}
-        acct_id = toks.get("account_id")
-        idt = decode_jwt_payload(toks.get("id_token", ""))
-        oa = idt.get("https://api.openai.com/auth") or {}
-        email = idt.get("email") or acct_id or "current-auth"
-        plan_type = oa.get("chatgpt_plan_type") or "unknown"
-        if not acct_id and not idt:
-            return None
-        return {
-            "key": "codex-auth-json",
-            "email": email,
-            "chatgpt_account_id": acct_id or oa.get("chatgpt_account_id"),
-            "plan_type": plan_type,
-            "is_live": True,
-            "source": "auth.json",
-        }
-    except Exception:
-        return None
+def get_live_auth_info(home=None) -> dict | None:
+    path = os.path.join(home, "auth.json") if home else AUTH_JSON
+    return login_info(CODEX_DIR, path, home)
 
 
 def load_accounts() -> list[dict]:
     live_info = get_live_auth_info()
-    live_acct_id = live_info.get("chatgpt_account_id") if live_info else None
-    accounts: list[dict] = []
-    seen_ids: set[str] = set()
-
-    if os.path.exists(OAUTH_ACCOUNTS_FILE):
+    if live_info:
+        return [live_info] if live_info["is_live"] else []
+    # Only offer a keychain/API-key login when the CLI confirms it. This
+    # runs in the background and is unnecessary for file-based accounts.
+    cli = find_codex_executable()
+    if cli:
         try:
-            with open(OAUTH_ACCOUNTS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            for key, info in (data.get("accounts") or {}).items():
-                idt = decode_jwt_payload(info.get("id_token", ""))
-                oa = idt.get("https://api.openai.com/auth") or {}
-                cid = info.get("chatgpt_account_id")
-                if cid:
-                    seen_ids.add(cid)
-                accounts.append(
-                    {
-                        "key": key,
-                        "email": info.get("email", "unknown"),
-                        "chatgpt_account_id": cid,
-                        "plan_type": oa.get("chatgpt_plan_type") or "unknown",
-                        "is_live": bool(cid and cid == live_acct_id),
-                        "source": "cc-switch",
-                    }
-                )
-        except Exception:
+            result = subprocess.run([cli, "login", "status"], env=system_tool_env(), timeout=3,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            if result.returncode == 0:
+                return [dict(key="default", email="Codex CLI", source="default",
+                             plan_type="unknown", is_live=True)]
+        except (OSError, subprocess.SubprocessError):
             pass
+    return []
 
-    if live_info and (not live_acct_id or live_acct_id not in seen_ids):
-        accounts.insert(0, live_info)
 
+def account_catalog(homes):
+    # CC Switch's full catalog belongs only in the import dialog.
+    accounts = [a for a in load_accounts() if a["is_live"]]
+    for home in dict.fromkeys(homes):
+        info = get_live_auth_info(home)
+        if info and info["is_live"]:
+            accounts.append(info)
+    return group_accounts(accounts)
+
+
+def group_accounts(profiles):
+    """One picker row per user/workspace, with every session directory attached."""
+    groups = {}
+    for profile in profiles:
+        groups.setdefault(identity(profile), []).append(profile)
+    accounts = []
+    for members in groups.values():
+        # Prefer a separate login, then a longer-lived one. History is
+        # resolved independently so switching the default login is safe.
+        members.sort(key=lambda a: (bool(a.get("home")), a.get("expires", math.inf)), reverse=True)
+        accounts.append(dict(members[0], profiles=members))
     return accounts
 
 
-def open_sqlite_readonly(db_path: str) -> sqlite3.Connection:
-    uri = pathlib.Path(db_path).resolve().as_uri() + "?mode=ro"
-    return sqlite3.connect(uri, uri=True)
+def account_profiles(accounts):
+    return (profile for account in accounts for profile in account["profiles"])
 
 
-def load_recent_threads(limit: int = 150) -> list[dict]:
-    if not os.path.exists(STATE_DB):
-        return []
-    try:
-        conn = open_sqlite_readonly(STATE_DB)
-        cur = conn.cursor()
-        rows = cur.execute(
-            """
-            SELECT id, cwd, title, updated_at, rollout_path, source
-            FROM threads
-            WHERE archived = 0
-              AND source NOT LIKE '%guardian%'
-            ORDER BY updated_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        conn.close()
-    except Exception:
-        return []
+def account_labels(accounts):
+    counts = Counter(a["email"].casefold() for a in accounts)
+    labels = []
+    for account in accounts:
+        name = account["email"]
+        if counts[name.casefold()] > 1:
+            name += "  ·  " + (account.get("chatgpt_account_id") or "")[-8:]
+        if account["plan_type"] != "unknown":
+            name += "  ·  " + account["plan_type"]
+        labels.append(name if name not in labels else f"{name}  ({len(labels) + 1})")
+    return labels
 
-    threads = []
-    for tid, cwd, title, updated_at, rollout_path, source in rows:
-        threads.append(
-            {
-                "id": tid,
-                "cwd": cwd or os.getcwd(),
-                "title": (title or "").replace("\n", " ").strip()[:90],
-                "updated_at": updated_at or 0,
-                "rollout_path": rollout_path,
-                "source": source,
-            }
-        )
-    return threads
+
+def session_homes(thread, home=None, linked_homes=()):
+    if thread.get("shared_history") or (not home and thread.get("owner")):
+        return tuple(dict.fromkeys((CODEX_DIR, *linked_homes, home or CODEX_DIR)))
+    return (home or CODEX_DIR,)
+
+
+def task_project(thread, home):
+    return check_project(thread["cwd"], home or CODEX_DIR, CODEX_DIR if thread.get("shared_history") else None)
+
+
+def session_locked(thread, home=None, linked_homes=()):
+    return any(is_thread_locked(thread["id"]) if h == CODEX_DIR else is_thread_locked(thread["id"], h)
+               for h in session_homes(thread, home, linked_homes))
+
+
+def load_recent_threads(limit: int = 150, *, home=None, owners=None) -> list[dict]:
+    path = os.path.join(home, "state_5.sqlite") if home else STATE_DB
+    return read_threads(path, limit, owners)
 
 
 def find_latest_reset_in_file(path: str | None, plan_type: str | None = None):
@@ -243,50 +228,77 @@ def find_latest_reset_in_file(path: str | None, plan_type: str | None = None):
 @lru_cache(maxsize=128)
 def _read_reset(path, plan_type, mtime_ns, size):
     # Cache only reset metadata, never the session contents.
-    latest = None
     try:
         with open(path, "rb") as f:
-            for line in f:
-                if b'"rate_limits"' not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except (json.JSONDecodeError, UnicodeError):
-                    continue
-                rl = (obj.get("payload") or {}).get("rate_limits") or obj.get("rate_limits")
-                if not rl or rl.get("limit_id") != "codex" or not rl.get("primary"):
-                    continue
-                if plan_type and plan_type != "unknown" and rl.get("plan_type") != plan_type:
-                    continue
-                resets_at = rl["primary"].get("resets_at")
-                ts = obj.get("timestamp", "")
-                if resets_at and (latest is None or ts > latest["recorded_at"]):
-                    latest = {
-                        "resets_at": int(resets_at),
-                        "used_percent": rl["primary"].get("used_percent"),
-                        "plan_type": rl.get("plan_type"),
-                        "recorded_at": ts,
-                        "source_file": os.path.basename(path),
-                    }
-    except Exception:
-        pass
+            # Large desktop sessions can exceed hundreds of MB. Look for the
+            # latest quota event at the end before scanning the entire log.
+            if size > 1024 * 1024:
+                f.seek(size - 1024 * 1024)
+                f.readline()
+                latest = _quota_events(f, path, plan_type)
+                if latest:
+                    return latest
+                f.seek(0)
+            return _quota_events(f, path, plan_type)
+    except OSError:
+        return None
+
+
+def _quota_events(f, path, plan_type):
+    latest = None
+    for line in f:
+        if b'"rate_limits"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+            rl = (obj.get("payload") or {}).get("rate_limits") or obj.get("rate_limits")
+            if not rl or rl.get("limit_id") != "codex" or not rl.get("primary"):
+                continue
+            if plan_type and plan_type != "unknown" and rl.get("plan_type") != plan_type:
+                continue
+            resets_at = int(rl["primary"].get("resets_at"))
+            ts = obj.get("timestamp", "")
+            if not isinstance(ts, str) or resets_at <= 0:
+                continue
+            if latest is None or ts >= latest["recorded_at"]:
+                datetime.datetime.fromtimestamp(resets_at)  # Must be displayable in local time.
+                latest = {
+                    "resets_at": resets_at,
+                    "used_percent": rl["primary"].get("used_percent"),
+                    "plan_type": rl.get("plan_type"),
+                    "recorded_at": ts,
+                    "source_file": os.path.basename(path),
+                }
+        except (AttributeError, TypeError, ValueError, OverflowError, OSError, RecursionError):
+            # A malformed event must not hide subsequent records.
+            continue
     return latest
 
 
-def detect_next_reset(rollout_path: str | None, plan_type: str | None, only_selected_session: bool = False, cancelled=lambda: False):
+def detect_next_reset(rollout_path: str | None, plan_type: str | None, only_selected_session: bool = False,
+                      cancelled=lambda: False, home=None, matched_paths=None):
+    if matched_paths is not None:
+        # Only paths from this user's indexed sessions may supply quota data.
+        if rollout_path is not None and rollout_path not in matched_paths:
+            return None
+    elif home and rollout_path and not pathlib.Path(rollout_path).resolve().is_relative_to(pathlib.Path(home).resolve()):
+        rollout_path = None
     info = find_latest_reset_in_file(rollout_path, plan_type)
-    if info or only_selected_session:
+    if only_selected_session or (info and info["resets_at"] > time.time()):
         return info
     files = []
-    for path in glob.iglob(SESSIONS_GLOB, recursive=True):
+    pattern = os.path.join(glob.escape(home), "sessions", "**", "*.jsonl") if home else SESSIONS_GLOB
+    for path in matched_paths if matched_paths is not None else glob.iglob(pattern, recursive=True):
         if cancelled():
             return None
+        if path == rollout_path:
+            continue
         try:
             files.append((os.path.getmtime(path), path))
         except OSError:
             continue
     files.sort(reverse=True)
-    best = None
+    best = info
     for _, path in files[:50]:
         if cancelled():
             return None
@@ -296,28 +308,13 @@ def detect_next_reset(rollout_path: str | None, plan_type: str | None, only_sele
     return best
 
 
-def load_run_state() -> dict:
-    if os.path.exists(RUN_STATE_FILE):
-        try:
-            with open(RUN_STATE_FILE, encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-
-def save_run_state(state: dict) -> None:
-    os.makedirs(CODEX_DIR, exist_ok=True)
-    with open(RUN_STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-
-
-def is_thread_locked(thread_id: str) -> bool:
-    lock_path = os.path.join(THREAD_LOCKS_DIR, f"{thread_id}.lock")
+def is_thread_locked(thread_id: str, home=None) -> bool:
+    folder = os.path.join(home, "thread-writer-locks") if home else THREAD_LOCKS_DIR
+    lock_path = os.path.join(folder, f"{thread_id}.lock")
     if not os.path.exists(lock_path):
         return False
     try:
-        with open(lock_path, "r+b") as f:
+        with open(lock_path, "r+b" if os.name == "nt" else "rb") as f:
             if os.name == "nt":
                 try:
                     f.seek(0)
@@ -329,7 +326,9 @@ def is_thread_locked(thread_id: str) -> bool:
                     return True
             else:
                 try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Check for Codex's exclusive writer without locking out
+                    # a simultaneous check by the queue or another sender.
+                    fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
                     return False
                 except BlockingIOError:
@@ -404,22 +403,38 @@ def find_codex_executable() -> str | None:
     return shutil.which("codex")
 
 
-FINAL = {"done", "failed"}
-STATE_LOCK = threading.Lock()
+FINAL = {"done", "failed", "in_cli", "account_error", "provider_error"}
+
+
+def _font_picker(available):
+    names = {name.casefold(): name for name in available}
+
+    def first(*choices, fallback):
+        return next((names[name.casefold()] for name in choices if name.casefold() in names), fallback)
+
+    return first
 
 
 def classic_families(available, fallback):
     """Choose installed UI faces, including localized names on Chinese Windows."""
-    names = {name.casefold(): name for name in available}
-
-    def first(*choices):
-        return next((names[name.casefold()] for name in choices if name.casefold() in names), fallback)
-
+    first = _font_picker(available)
     return {
         "zh": first("SimSun", "宋体", "NSimSun", "新宋体", "WenQuanYi Zen Hei Sharp",
-                    "文泉驿点阵正黑", "Songti SC", "STSong", "Noto Serif CJK SC", "Noto Sans CJK SC"),
-        "en": first("Tahoma", "Microsoft Sans Serif", "Arial", "Liberation Sans", "Helvetica"),
+                    "文泉驿点阵正黑", "Songti SC", "STSong", "Noto Serif CJK SC", "Noto Sans CJK SC",
+                    fallback=fallback),
+        "en": first("Tahoma", "Microsoft Sans Serif", "Arial", "Liberation Sans", "Helvetica", fallback=fallback),
     }
+
+
+def display_families(available, default, fixed):
+    """Use local sans and mono faces for queue text and clocks, respectively."""
+    first = _font_picker(available)
+    content = first("Noto Sans CJK SC", "Source Han Sans SC", "思源黑体", "Microsoft YaHei UI",
+                    "Microsoft YaHei", "微软雅黑", "PingFang SC", "苹方-简", "Segoe UI",
+                    "Noto Sans", "Helvetica", "DejaVu Sans", fallback=default)
+    numbers = first("JetBrains Mono", "JetBrainsMono Nerd Font Mono", "Cascadia Mono",
+                    "Consolas", "Menlo", "DejaVu Sans Mono", fallback=fixed)
+    return content, numbers
 
 
 def remaining_percent(used):
@@ -477,6 +492,17 @@ class CodexAutoResumeApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.cfg = load_config()
+        homes = self.cfg.get("account_homes")
+        self.cfg["account_homes"] = list(dict.fromkeys(
+            h for h in (homes if isinstance(homes, list) else [])
+            if isinstance(h, str) and os.path.isabs(h) and h != CODEX_DIR))
+        excluded = self.cfg.get("switch_excluded")
+        self.cfg["switch_excluded"] = [h for h in (excluded if isinstance(excluded, list) else [])
+                                       if isinstance(h, str) and h not in self.cfg["account_homes"]]
+        self.cfg["sync_cc_switch"] = self.cfg.get("sync_cc_switch") is True
+        self.switch_sync = tk.BooleanVar(value=self.cfg["sync_cc_switch"])
+        self.switch_signature = None
+        self.switch_sync_running = False
         self.system_lang = system_language()
         self.preference = self.cfg.get("language", "auto")
         if self.preference not in ("en", "zh", "auto"):
@@ -563,7 +589,10 @@ class CodexAutoResumeApp:
         self.scale = max(1, min(root.winfo_fpixels("1i") / 96,
                                 root.winfo_screenwidth() / 850, root.winfo_screenheight() / 675))
         default = font.nametofont("TkDefaultFont", root=root).actual("family")
-        self.families = classic_families(font.families(root), default)
+        available = font.families(root)
+        self.families = classic_families(available, default)
+        fixed = font.nametofont("TkFixedFont", root=root).actual("family")
+        self.content_family, self.number_family = display_families(available, default, fixed)
         family = self.families[self.lang]
         # Shared Tk fonts let existing widgets follow a language change in place.
         self.body = font.Font(root=root, family=family, size=-self.p(13))
@@ -594,7 +623,7 @@ class CodexAutoResumeApp:
         self.heading = self.ui.heading(self.root, self, self.t("queue"))
         toolbar = ttk.Frame(self.root, style="Toolbar.TFrame", padding=(p(6), p(5)))
         toolbar.pack(fill="x", padx=2, pady=(1, 0))
-        self.new_btn = self._button(toolbar, "new", self._new_task)
+        self.new_btn = self._button(toolbar, "new", self._new_task, "Action.TButton")
         self.edit_btn = self._button(toolbar, "edit", self.edit_selected_task)
         self.duplicate_btn = self._button(toolbar, "duplicate", self.duplicate_selected_task)
         self.cancel_btn = self._button(toolbar, "cancel", self.cancel_selected_task)
@@ -666,7 +695,6 @@ class CodexAutoResumeApp:
         self.emphasis.configure(family=family, size=-self.p(14 if compact_zh else 13),
                                 weight="normal" if compact_zh else "bold")
         self.root.title(self.t("app"))
-        self.ui.title.configure(family=family)
         self.heading.itemconfigure("title", text=self.t("queue"))
         self.heading.itemconfigure("local", text=self.t("local"))
         for widget, key in self.labels:
@@ -737,11 +765,14 @@ class CodexAutoResumeApp:
         if not self.dialog:
             return
         stamp, error = self._time()
-        if not self._selected_thread():
+        account = self._selected_account()
+        if not account:
+            error = self._account_hint()
+        elif stamp and account.get("expires", math.inf) <= stamp:
+            error = "import_too_late"
+        elif not self._selected_thread():
             error = "select"
-        elif self.source_task and self.last_account and not self._selected_account():
-            error = "choose_account"
-        color = MUTED if error in ("select", "detecting") else RED
+        color = MUTED if error in ("select", "detecting", "loading", "login_needed") else RED
         if error:
             preview = self.t(error)
         elif self.mode.get() == "now":
@@ -770,6 +801,13 @@ class CodexAutoResumeApp:
         task = self._selected_task()
         return task is not None and task.status != "sending" and not self.dialog
 
+    def show_failure(self, task):
+        reason = task.failure_reason
+        if not reason:
+            return
+        text = error_text(reason, self.lang) if reason in ERROR_CODES else self.t(reason, task.task_id)
+        messagebox.showerror(f"#{task.task_id} · {self.t(task.status)}", text, parent=self.root)
+
     def edit_selected_task(self, event=None):
         if self.can_edit_selected():
             self._new_task(self._selected_task())
@@ -797,11 +835,13 @@ class CodexAutoResumeApp:
         self.source_task = task
         self.editing_task = None if duplicate else task
         self.saved_selection = self.last_account, self.last_thread
+        self.pending_login = None
         if task:
             self.last_account = task.account_key
             self.last_thread = task.thread["id"]
         self.buffer_var.set(str(task.buffer_seconds if task else self.cfg["buffer_seconds"]))
         self.only_selected_var.set(task.only_selected if task else self.cfg["only_selected_session"])
+        self.open_cli_var = tk.BooleanVar(value=task.open_cli if task else self.cfg["open_cli"])
         self.retries = tk.StringVar(value=task.max_retries if task else self.cfg["max_retries"])
         self.retry_delay = tk.StringVar(value=task.retry_delay if task else self.cfg["retry_delay_seconds"])
         self.mode.set("custom" if task else "reset")
@@ -867,12 +907,28 @@ class CodexAutoResumeApp:
     def _session_picker(self, parent):
         p = self.p
         header = self._section(parent, 1, "pick")
-        self.refresh = self._button(header, "refresh", self.refresh_data, "Small.TButton")
+        self.refresh = self._button(header, "refresh", self._refresh_accounts, "Small.TButton")
         self.refresh.pack(side="right")
-        self.acc_combo = ttk.Combobox(parent, state="readonly", width=1, font=self.small)
+        self.account_btn = self._button(header, "accounts", self._account_menu, "Small.TButton")
+        self.account_btn.pack(side="right", padx=p(5))
+        self.account_menu = tk.Menu(parent, tearoff=False, font=self.body)
+        self.acc_combo = ttk.Combobox(parent, state="readonly", width=1, font=self.small,
+                                      exportselection=False, style="Account.TCombobox",
+                                      postcommand=self._check_account_files)
         self.acc_combo.pack(fill="x")
-        self.acc_combo.bind("<<ComboboxSelected>>", self.on_selection_change)
-        row = ttk.Frame(parent)
+        self.acc_combo.bind("<<ComboboxSelected>>", self._account_changed)
+        self.local_recents = []
+        self.history_bar = ttk.Frame(parent)
+        self.history_scope = tk.StringVar(value="mine" if self.cfg.get("history_scope") == "mine" else "local")
+        if self.source_task and self.source_task.thread.get("resume_as"):
+            self.history_scope.set("local")
+        self.history_buttons = {}
+        for value, key in (("local", "local_recents"), ("mine", "account_sessions")):
+            button = ttk.Radiobutton(self.history_bar, text=self.t(key), style="Language.Choice.TRadiobutton",
+                                     variable=self.history_scope, value=value, command=self._history_changed)
+            button.pack(side="left", fill="x", expand=True)
+            self.history_buttons[value] = button
+        row = self.search_row = ttk.Frame(parent)
         row.pack(fill="x", pady=p(7))
         self.search_var = tk.StringVar()
         ttk.Label(row, image=self.ui.icons["search"]).pack(side="left")
@@ -902,6 +958,10 @@ class CodexAutoResumeApp:
         self.empty_sessions = self._label(listing, anchor="center", fg=MUTED, background="white")
         return search
 
+    def _history_changed(self):
+        self.cfg["history_scope"] = self.history_scope.get()
+        self._account_changed()
+
     def _schedule_fields(self, parent):
         p = self.p
         header = self._section(parent, 2, "plan")
@@ -926,6 +986,9 @@ class CodexAutoResumeApp:
         p = self.p
         header = self._section(parent, 3, "write")
         self._button(header, "reset_prompt", self._default_message, "Small.TButton").pack(side="right")
+        self.open_cli_check = ttk.Checkbutton(header, text=self.t("open_cli"), variable=self.open_cli_var,
+                                              command=self._show_send_options)
+        self.open_cli_check.pack(side="right", padx=p(8))
         frame = ttk.Frame(parent, style="Inset.TFrame", padding=2)
         frame.pack(fill="both", expand=True)
         self.message = tk.Text(frame, width=1, height=2, font=self.body, wrap="word", undo=True,
@@ -946,10 +1009,26 @@ class CodexAutoResumeApp:
         self.scope_check = ttk.Checkbutton(row, text=self.t("scope"), variable=self.only_selected_var,
                                            command=self.on_selection_change)
         self.scope_check.pack(side="right")
+        details = ttk.Frame(parent)
+        details.pack(fill="x")
+        self.retry_fields = ttk.Frame(details)
+        self.cli_hint = self._label(details, "cli_hint", font=self.small, fg=PRIMARY)
+        self.retry_fields.grid(row=0, column=0, sticky="w")
+        self.cli_hint.grid(row=0, column=0, sticky="w")
         for key, var, start, end in (("retries", self.retries, 0, 5), ("interval", self.retry_delay, 5, 300)):
-            self._label(parent, key).pack(side="left", padx=(0, p(5)))
-            ttk.Spinbox(parent, textvariable=var, from_=start, to=end, width=4, justify="center").pack(
-                side="left", padx=(0, p(20)))
+            self._label(self.retry_fields, key).pack(side="left", padx=(0, p(5)))
+            entry = ttk.Spinbox(self.retry_fields, textvariable=var, from_=start, to=end, width=4, justify="center")
+            entry.pack(side="left", padx=(0, p(20)))
+        details.rowconfigure(0, minsize=entry.winfo_reqheight())
+        self._show_send_options()
+
+    def _show_send_options(self):
+        if self.open_cli_var.get():
+            self.retry_fields.grid_remove()
+            self.cli_hint.grid()
+        else:
+            self.cli_hint.grid_remove()
+            self.retry_fields.grid()
 
     def _cancel_scan(self):
         self.scan_version += 1
@@ -978,10 +1057,193 @@ class CodexAutoResumeApp:
             self.dialog = None
             self._render_queue()
 
+    def _account_menu(self):
+        menu = self.account_menu
+        menu.delete(0, "end")
+        account = self._selected_group() or {}
+        home = account.get("home")
+        menu.add_command(label=self.t("import_local"), command=self._import_local)
+        menu.add_command(label=self.t("import_switch"), command=self._import_switch)
+        menu.add_checkbutton(label=self.t("switch_auto"), variable=self.switch_sync,
+                             command=self._toggle_switch_sync)
+        menu.add_command(label=self.t("new_account"), command=self._login_account)
+        menu.add_command(label=self.t("link_home"), command=self._link_home)
+        menu.add_separator()
+        menu.add_command(label=self.t("new_session"), command=self._new_session,
+                         state="normal" if account else "disabled")
+        if home:
+            menu.add_command(label=self.t("unlink_home"), command=lambda: self._unlink_home(home))
+        btn = self.account_btn
+        menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def _import_switch(self):
+        return SwitchDialog(self, CODEX_DIR, OAUTH_ACCOUNTS_FILE, AUTH_JSON)
+
+    def _toggle_switch_sync(self):
+        self.cfg["sync_cc_switch"] = self.switch_sync.get()
+        self.switch_signature = None
+        save_config(self.cfg)
+        self._watch_switch()
+
+    def _refresh_accounts(self):
+        if self.cfg["sync_cc_switch"]:
+            # Also check provider records that only changed in the database.
+            self.switch_signature = None
+            self._watch_switch()
+        else:
+            self.refresh_data()
+
+    def _watch_switch(self):
+        if not self.cfg["sync_cc_switch"] or self.switch_sync_running:
+            return
+        stamp = source_signature(OAUTH_ACCOUNTS_FILE, AUTH_JSON)
+        if stamp == self.switch_signature:
+            return
+        self.switch_sync_running = True
+        excluded = tuple(self.cfg["switch_excluded"])
+
+        def synced(homes):
+            self.switch_sync_running = False
+            if not self.cfg["sync_cc_switch"]:
+                return
+            self.switch_signature = stamp
+            if not isinstance(homes, Exception):
+                self._link_imports(homes, automatic=True)
+            if self.dialog:
+                # Keep the selected sender, session and draft on a global switch.
+                self.refresh_data()
+                for child in self.dialog.winfo_children():
+                    if isinstance(child, SwitchDialog):
+                        child.refresh()
+
+        self._background(lambda: sync_accounts(CODEX_DIR, OAUTH_ACCOUNTS_FILE, AUTH_JSON,
+                                               excluded=excluded), synced)
+
+    def _import_local(self):
+        title = self.t("import_local_title")
+        try:
+            info = preview_import(AUTH_JSON)
+            prompt = self.t("import_confirm", info["email"], fmt_ts(info["expires"]))
+            if not messagebox.askyesno(title, prompt, parent=self.dialog):
+                return
+            home = import_current(CODEX_DIR, AUTH_JSON, info)
+        except ImportProblem as exc:
+            messagebox.showwarning(title, self.t(str(exc)), parent=self.dialog)
+            return
+        self._select_home(home)
+
+    def _select_home(self, home):
+        self._select_homes([home])
+
+    def _link_imports(self, homes, *, automatic=False):
+        linked = self.cfg["account_homes"]
+        excluded = self.cfg["switch_excluded"]
+        added = [home for home in dict.fromkeys(homes)
+                 if home not in linked and not (automatic and home in excluded)]
+        if added:
+            self.cfg["switch_excluded"] = [home for home in excluded if home not in added]
+            linked.extend(added)
+            save_config(self.cfg)
+
+    def _select_homes(self, homes):
+        self._link_imports(homes)
+        self.search_var.set("")
+        self.last_account = "home:" + homes[0]
+        self.last_thread = None
+        self.refresh_data()
+
+    def _link_home(self):
+        folder = filedialog.askdirectory(parent=self.dialog, title=self.t("link_title"), mustexist=True)
+        if not folder:
+            return
+        home = os.path.realpath(folder)
+        info = get_live_auth_info(home)
+        if os.path.normcase(home) == os.path.normcase(CODEX_DIR) or not info or not info["is_live"]:
+            messagebox.showwarning(self.t("account_title"), self.t("invalid_home"), parent=self.dialog)
+            return
+        self._select_home(home)
+
+    def _unlink_home(self, home):
+        if any(t.home == home and t.status not in FINAL for t in self.tasks.values()):
+            messagebox.showwarning(self.t("account_title"), self.t("profile_busy"), parent=self.dialog)
+            return
+        self.cfg["account_homes"].remove(home)
+        if pathlib.Path(home).parent == pathlib.Path(CODEX_DIR) / "auto-resume-accounts":
+            self.cfg["switch_excluded"].append(home)
+        save_config(self.cfg)
+        self.last_account = None
+        self.refresh_data()
+
+    def _login_account(self):
+        if not find_codex_executable():
+            messagebox.showerror(self.t("missing"), self.t("cli_help"), parent=self.dialog)
+            return
+        try:
+            base = os.path.join(CODEX_DIR, "auto-resume-accounts")
+            os.makedirs(base, mode=0o700, exist_ok=True)
+            home = tempfile.mkdtemp(prefix="codex-", dir=base)
+        except OSError as exc:
+            messagebox.showerror(self.t("account_title"), str(exc), parent=self.dialog)
+            return
+        self.pending_login = "home:" + home
+        self._select_home(home)
+        self._account_terminal(home, home, ["login"])
+
+    def _new_session(self):
+        self._check_account_files()
+        account = self._selected_group()
+        if not account:
+            return
+        folder = filedialog.askdirectory(parent=self.dialog, title=self.t("pick_project"), mustexist=True)
+        if folder:
+            home = account.get("home")
+            flags = ["--no-daemon"] if home else []
+            self._account_terminal(home, folder, [*flags, "--cd", folder])
+
+    def open_task_project(self, task):
+        """Review project trust in the selected CLI without replaying the task."""
+        if task.identity or task.home:
+            current = get_live_auth_info(task.home)
+            if not current or not current["is_live"] or identity(current) != task.identity:
+                messagebox.showerror(self.t("account_error"), self.t("account_changed", task.task_id), parent=self.root)
+                return
+        cwd = task.thread["cwd"]
+        if not os.path.isdir(cwd):
+            messagebox.showerror(self.t("failed"), self.t("missing_project", task.task_id), parent=self.root)
+            return
+        home = task.home or (CODEX_DIR if task.identity else None)
+        self._account_terminal(home, cwd, ["--no-daemon", "--cd", os.path.abspath(cwd)])
+
+    def _account_terminal(self, home, cwd, args):
+        codex = find_codex_executable()
+        if not codex:
+            messagebox.showerror(self.t("missing"), self.t("cli_help"), parent=self.dialog)
+            return
+        win = self.dialog
+
+        def start():
+            proc = launch_terminal(codex, cwd, args, account_env(system_tool_env(), home))
+            if proc is not None:
+                threading.Thread(target=proc.wait, daemon=True).start()
+
+        def done(result):
+            if self.dialog is win and isinstance(result, Exception):
+                messagebox.showerror(self.t("account_title"), self.t("terminal_error"), parent=win)
+
+        self._background(start, done)
+
     def refresh_data(self):
         self.data_version += 1
         version = self.data_version
+        homes = tuple(self.cfg["account_homes"])
         self.refresh.configure(state="disabled")
+        self.acc_combo.configure(state="disabled")
+        self.account_btn.configure(state="disabled")
+        self.history_bar.pack_forget()
+        self.local_recents = []
+        self.all_threads = []
+        self._cancel_scan()
+        self.tree.delete(*self.tree.get_children())
         self.empty_sessions.configure(text=self.t("loading"))
         self.empty_sessions.place(relx=.5, rely=.5, anchor="center")
         self._preview()
@@ -990,39 +1252,123 @@ class CodexAutoResumeApp:
             if not self.dialog or version != self.data_version:
                 return
             self.refresh.configure(state="normal")
+            self.account_btn.configure(state="normal")
             if isinstance(result, Exception):
                 messagebox.showerror(self.t("warning"), self.t("error", str(result)), parent=self.dialog)
-                result = ([], [])
-            self.accounts, self.all_threads = result
-            task = self.source_task
-            if task and not any(th["id"] == task.thread["id"] for th in self.all_threads):
-                self.all_threads = [task.thread, *self.all_threads]
-            labels = []
-            selected = 0
-            for i, account in enumerate(self.accounts):
-                live = "  ·  " + self.t("live") if account["is_live"] else ""
-                labels.append(f"{account['email']}  ·  {account['plan_type']}  ·  {account['source']}{live}")
-                if account["is_live"]:
-                    selected = i
-            self.acc_combo["values"] = labels
-            if task and self.last_account and not any(a["key"] == self.last_account for a in self.accounts):
-                self.acc_combo.set(self.t("choose_account"))
-            elif labels:
-                self.acc_combo.current(next((i for i, a in enumerate(self.accounts)
-                                             if a["key"] == self.last_account), selected))
-            else:
-                self.acc_combo.set(self.t("no_account"))
-            self._apply_thread_filter()
-        self._background(lambda: (load_accounts(), load_recent_threads()), loaded)
+                result = ([], {}, [])
+            self.accounts, self.sessions_by_home, self.local_recents = result
+            self._show_accounts()
 
-    def _apply_thread_filter(self):
+        def load():
+            accounts = account_catalog(homes)
+            sessions = collect_sessions(account_profiles(accounts), load_recent_threads, CODEX_DIR)
+            recents = (read_threads(STATE_DB, 150, recents=True)
+                       if any(session_owner(p) for p in account_profiles(accounts)) else [])
+            return accounts, sessions, recents
+
+        self._background(load, loaded)
+
+    def _account_hint(self):
+        if self.refresh.instate(["disabled"]):
+            return "loading"
+        if self.pending_login and self.last_account == self.pending_login:
+            return "login_needed"
+        return "choose_account" if self.last_account and self.accounts else "no_account"
+
+    def _show_accounts(self):
+        labels = account_labels(self.accounts)
+        selected = None
+        task = self.source_task
+        for i, group in enumerate(self.accounts):
+            if any(p["key"] == self.last_account for p in group["profiles"]):
+                if task and task.account_key == self.last_account and task.identity and identity(group) != task.identity:
+                    continue
+                selected = i
+                break
+
+        self.acc_combo.configure(values=labels, state="readonly" if labels else "disabled")
+        if selected is not None or (labels and not self.last_account):
+            self.acc_combo.current(selected or 0)
+            self.pending_login = None
+        else:
+            # Losing a selected login must never move the draft to another user.
+            self.acc_combo.set(self.t(self._account_hint()))
+        self._account_changed(keep_selection=True)
+
+    def _check_account_files(self):
+        # Recheck on opening the list or submitting a draft.
+        available = []
+        for account in account_profiles(self.accounts):
+            if account["source"] == "default":
+                available.append(account)
+                continue
+            current = get_live_auth_info(account.get("home"))
+            if current and current["is_live"] and identity(current) == identity(account):
+                available.append(current)
+        groups = group_accounts(available)
+        if self.accounts != groups:
+            self.accounts = groups
+            self._show_accounts()
+
+    def _account_changed(self, event=None, *, keep_selection=False):
+        # Tk highlights the entire value after a mouse or keyboard selection.
+        # Keep the address legible when focus moves to a different control.
+        self.acc_combo.selection_clear()
+        self.acc_combo.icursor(0)
+        self.acc_combo.xview_moveto(0)
+        group = self._selected_group()
+        profiles = group["profiles"] if group else []
+        sender = next((p for p in profiles if session_owner(p)), None)
+        can_share = bool(sender and self.local_recents)
+        show_local = can_share and self.history_scope.get() == "local"
+        if can_share:
+            self.history_bar.pack(fill="x", before=self.search_row, pady=(self.p(6), 0))
+        else:
+            self.history_bar.pack_forget()
+        task = self.source_task
+        sessions = {}
+        self.thread_profiles = {}
+        # A session may be indexed in more than one directory. Prefer its
+        # previous binding when editing or refreshing, even for identical IDs.
+        for profile in sorted(profiles, key=lambda p: p["key"] != self.last_account):
+            home = profile.get("home")
+            threads = self.sessions_by_home.get(home, [])
+            if can_share and not home:
+                # Recents binds unattributed rows to the chosen sender.
+                threads = [t for t in threads if t.get("owner")]
+            if (task and task.home == home and (not task.identity or task.identity == identity(profile))
+                    and (not task.thread.get("resume_as") or
+                         (show_local and task.thread["resume_as"] == session_owner(profile)))
+                    and not any(th["id"] == task.thread["id"] for th in threads)):
+                threads = [task.thread, *threads]
+            for thread in threads:
+                tid = thread["id"]
+                if tid not in sessions:
+                    sessions[tid] = thread
+                    self.thread_profiles[tid] = profile
+        if show_local:
+            for thread in other_local_sessions(self.local_recents, sender):
+                tid = thread["id"]
+                if tid not in sessions:
+                    sessions[tid] = thread
+                    self.thread_profiles[tid] = sender
+        self.all_threads = list(sessions.values())
+        if show_local or len(profiles) > 1:
+            self.all_threads.sort(key=lambda th: th["updated_at"] or 0, reverse=True)
+        if event and self.search_var.get():
+            self.search_var.set("")
+        else:
+            self._apply_thread_filter(keep_selection=keep_selection)
+
+    def _apply_thread_filter(self, *, keep_selection=False):
         keyword = self.search_var.get().strip().casefold()
         self.filtered_threads = [t for t in self.all_threads if not keyword or any(
-            keyword in t[k].casefold() for k in ("id", "title", "cwd"))]
+            keyword in t.get(k, "").casefold() for k in ("id", "title", "original_title", "cwd"))]
         old = self.tree.get_children()
         if old:
             self.tree.delete(*old)
-        selected = "0"
+        # Don't redirect a draft to the first row if its target disappeared.
+        selected = None if keep_selection and self.last_thread else "0"
         for i, thread in enumerate(self.filtered_threads):
             if thread["id"] == self.last_thread:
                 selected = str(i)
@@ -1032,11 +1378,19 @@ class CodexAutoResumeApp:
                 thread["title"] or thread["id"], os.path.basename(thread["cwd"]) or thread["cwd"], updated))
         if self.filtered_threads:
             self.empty_sessions.place_forget()
-            self.tree.selection_set(selected)
-            self.tree.focus(selected)
-            self.tree.see(selected)
+            if selected is not None:
+                self.tree.selection_set(selected)
+                self.tree.focus(selected)
+                self.tree.see(selected)
         else:
-            self.empty_sessions.configure(text=self.t("no_matches") if keyword else self.t("empty_hint"))
+            account = self._selected_account()
+            if not account:
+                hint = "account_import_hint"
+            elif keyword:
+                hint = "no_matches"
+            else:
+                hint = "profile_empty" if account.get("home") else "empty_hint"
+            self.empty_sessions.configure(text=self.t(hint))
             self.empty_sessions.place(relx=.5, rely=.5, anchor="center")
         self.on_selection_change()
 
@@ -1044,9 +1398,18 @@ class CodexAutoResumeApp:
         selection = self.tree.selection()
         return self.filtered_threads[int(selection[0])] if selection else None
 
-    def _selected_account(self):
+    def _selected_group(self):
         index = self.acc_combo.current()
         return self.accounts[index] if 0 <= index < len(self.accounts) else None
+
+    def _selected_account(self):
+        group = self._selected_group()
+        if not group:
+            return None
+        thread = self._selected_thread()
+        if thread:
+            return self.thread_profiles[thread["id"]]
+        return group["profiles"][0]
 
     def _row_changed(self, event):
         if self.dialog and event.widget == self.tree:
@@ -1062,8 +1425,6 @@ class CodexAutoResumeApp:
         account, thread = self._selected_account(), self._selected_thread()
         if account:
             self.last_account = account["key"]
-        elif not self.source_task:
-            self.last_account = None
         if not thread:
             self.selected_id = None
             self.id_label.configure(text="\n\n")
@@ -1072,18 +1433,28 @@ class CodexAutoResumeApp:
             return
         self.selected_id = self.last_thread = thread["id"]
         updated = fmt_ts(thread["updated_at"]) if thread["updated_at"] else "—"
-        self.id_label.configure(text=f"{self.t('updated')}  {updated}\n{thread['cwd']}\n{thread['id']}")
+        detail = f"{self.t('updated')}  {updated}"
+        self.id_label.configure(text=f"{detail}\n{thread['cwd']}\n{thread['id']}", foreground=MUTED)
         self.checking = self.mode.get() == "reset"
         self._update_detection_label(thread)
         self._preview()
         if self.checking:
             version = self.scan_version
-            request = (version, thread, account["plan_type"] if account else None, self.only_selected_var.get())
+            matched = None
+            if thread.get("owner") or session_owner(account):
+                # A foreign session's last quota event may belong to a different
+                # account, even if the subscriptions have identical plan names.
+                owner = thread.get("resume_as") or thread.get("owner")
+                matched = tuple(t["rollout_path"] for t in self.all_threads
+                                if not t.get("resume_as") and t.get("owner") == owner and t.get("rollout_path"))
+            only = self.only_selected_var.get()
+            request = (version, thread, account["plan_type"] if account else None, only,
+                       account.get("home") if account else None, matched)
             self.scan_timer = self.root.after(110, self._start_scan, request)
 
     def _start_scan(self, request):
         self.scan_timer = None
-        version, thread, plan, only = request
+        version, thread, plan, only, home, matched = request
         if version != self.scan_version:
             return
         if self.scanning:
@@ -1111,33 +1482,41 @@ class CodexAutoResumeApp:
                 pending, self.scan_pending = self.scan_pending, None
                 self._start_scan(pending)
 
-        self._background(lambda: detect_next_reset(thread["rollout_path"], plan, only,
-                                                   lambda: version != self.scan_version), done)
+        path = None if thread.get("resume_as") else thread["rollout_path"]
+        self._background(lambda: detect_next_reset(path, plan, only,
+                                                   lambda: version != self.scan_version, home, matched), done)
 
     def _update_detection_label(self, thread):
-        busy = is_thread_locked(thread["id"])
-        parts = [self.t("busy" if busy else "free")]
+        busy = session_locked(thread, (self._selected_account() or {}).get("home"), self.cfg["account_homes"])
+        parts = [self.t("lock_policy" if busy else "free")]
+        color = RED if busy else GREEN
         if self.editing_task and self.editing_task.status not in FINAL:
             parts.append(self.t("paused"))
         if self.mode.get() == "timer":
             parts.append(self.t("starts"))
         if self.reset_info:
             parts.append(self.t("reset_at", fmt_ts(self.reset_info["resets_at"])))
-        self.detect_label.configure(text="   ·   ".join(parts), foreground=RED if busy else GREEN)
+        self.detect_label.configure(text="   ·   ".join(parts), foreground=color)
 
     def add_task_to_queue(self):
+        self._check_account_files()
         thread = self._selected_thread()
         account = self._selected_account()
         old = self.editing_task
-        if not thread or (self.source_task and self.last_account and not account):
+        if not thread or not account:
             return
+        home = account.get("home")
         try:
             retries, delay = int(self.retries.get()), int(self.retry_delay.get())
             if not (0 <= retries <= 5 and 5 <= delay <= 300):
                 raise ValueError
         except ValueError:
-            messagebox.showwarning(self.t("options"), self.t("invalid_options"), parent=self.dialog)
-            return
+            if not self.open_cli_var.get():
+                messagebox.showwarning(self.t("options"), self.t("invalid_options"), parent=self.dialog)
+                return
+            # Ignore unfinished edits in hidden retry controls.
+            retries = self.source_task.max_retries if self.source_task else self.cfg["max_retries"]
+            delay = self.source_task.retry_delay if self.source_task else self.cfg["retry_delay_seconds"]
         if not self.message.get("1.0", "end-1c").strip():
             messagebox.showwarning(self.t("warning"), self.t("no_text"), parent=self.dialog)
             self.message.focus_set()
@@ -1146,19 +1525,43 @@ class CodexAutoResumeApp:
             self._cli_checked(None)
             messagebox.showerror(self.t("missing"), self.t("cli_help"), parent=self.dialog)
             return
-        if account and not account["is_live"] and not messagebox.askyesno(
-                self.t("account_title"), self.t("account_warn", account["email"]), parent=self.dialog):
-            return
-        if is_thread_locked(thread["id"]) and not messagebox.askyesno(
-                self.t("lock_title"), self.t("lock_warn", thread["id"]), parent=self.dialog):
-            return
-        # Compute the deadline after confirmation, so a countdown never starts early.
+        if thread.get("resume_as"):
+            # Pin the selection on the queued copy. The task must never drift
+            # to the current global login or to a different Recents entry.
+            sender = session_owner(account)
+            if not sender or sender != thread["resume_as"]:
+                self.refresh_data()
+                return
+            thread = dict(thread, confirmed_for=sender)
         stamp, error = self._time()
-        if error:
+        if error or account.get("expires", math.inf) <= stamp:
             self._preview()
             return
+        if (thread.get("owner") or thread.get("shared_history")) and not still_owned(thread, account, CODEX_DIR):
+            messagebox.showwarning(self.t("warning"), self.t("stale_draft"), parent=self.dialog)
+            self.refresh_data()
+            return
+        project = task_project(thread, home)
+        if project.mode == "missing_project":
+            messagebox.showwarning(self.t("warning"), self.t("folder_gone", thread["cwd"]), parent=self.dialog)
+            return
+        if not self.open_cli_var.get():
+            if project.mode in ("cli_untrusted", "cli_config"):
+                messagebox.showwarning(self.t("warning"), error_text(project.mode, self.lang), parent=self.dialog)
+                return
+            if project.mode == "ask":
+                if not messagebox.askyesno(self.t("project_review"), self.t("project_once", project.directory[0]),
+                                           default="no", parent=self.dialog):
+                    return
+                project = ProjectCheck(project.directory, "approved")
+                # A directory review can outlast an immediate deadline or a
+                # short-lived login. Recompute the schedule before queuing.
+                stamp, error = self._time()
+                if error or account.get("expires", math.inf) <= stamp:
+                    self._preview()
+                    return
         text = self.message.get("1.0", "end-1c").strip()
-        email = account["email"] if account else "—"
+        email = account["email"]
         if old:
             tid = old.task_id
             if self.mode.get() == "custom" and stamp == int(old.target_ts):
@@ -1174,12 +1577,15 @@ class CodexAutoResumeApp:
         except ValueError:
             pass
         task = ScheduledTask(tid, email, thread, text, stamp, retries, delay,
-                             account_key=account["key"] if account else None,
-                             only_selected=self.only_selected_var.get(), buffer_seconds=buffer)
+                             account_key=account["key"],
+                             home=home, identity=identity(account) if account["source"] != "default" else None,
+                             only_selected=self.only_selected_var.get(), buffer_seconds=buffer,
+                             open_cli=self.open_cli_var.get(), project=project)
         if not old:
             self.cfg.update(text=text if self.custom_message or self.message.edit_modified() else None,
                             max_retries=retries, retry_delay_seconds=delay,
-                            only_selected_session=task.only_selected, buffer_seconds=buffer)
+                            only_selected_session=task.only_selected, buffer_seconds=buffer,
+                            open_cli=task.open_cli)
         self.tasks[tid] = task
         self._close_dialog(saved=True)
         self.q_tree.select(tid)
@@ -1232,8 +1638,14 @@ class CodexAutoResumeApp:
         active = status not in FINAL
         seconds = task.target_ts - now if status in ("waiting", "retrying") else 0
         session_id = task.thread["id"]
-        if active and session_id not in locks:
-            locks[session_id] = is_thread_locked(session_id)
+        if active and task.session_key not in locks:
+            locks[task.session_key] = session_locked(task.thread, task.home, self.cfg["account_homes"])
+        if task.editing and active:
+            status = "editing"
+        elif active and task.waiting_for_session:
+            status = "session_wait"
+        elif status == "waiting" and task.open_cli:
+            status = "cli_queued"
         return QueueRow(
             task_id=task.task_id,
             countdown=duration(seconds),
@@ -1241,9 +1653,10 @@ class CodexAutoResumeApp:
             message=task.summary,
             scheduled=datetime.datetime.fromtimestamp(task.target_ts).strftime("%H:%M:%S"),
             account=task.account_email,
-            status="editing" if task.editing and active else status,
+            status=status,
             active=active, urgent=0 < seconds <= 60,
-            busy=active and locks[session_id],
+            busy=active and locks[task.session_key],
+            has_error=bool(task.failure_reason),
         )
 
     def _render_queue(self):
@@ -1263,10 +1676,17 @@ class CodexAutoResumeApp:
         self._queue_buttons()
 
     def _tick(self):
+        self._watch_switch()
         self.local_time.set(time.strftime("%H:%M:%S", time.localtime(time.time())))
         if self.tasks:
             self._render_queue()
         if self.dialog:
+            now = time.time()
+            if not self.refresh.instate(["disabled"]) and any(
+                    a.get("expires", math.inf) <= now for a in account_profiles(self.accounts)):
+                self.accounts = group_accounts(a for a in account_profiles(self.accounts)
+                                               if a.get("expires", math.inf) > now)
+                self._show_accounts()
             self._preview()
             if self._selected_thread():
                 self._update_detection_label(self._selected_thread())
@@ -1342,47 +1762,117 @@ class CodexAutoResumeApp:
         self._background(run, done)
 
     def _run_task_worker(self, task):
+        try:
+            self._send_attempt(task)
+        except Exception:
+            # The outcome may be unknown. Never schedule a second message here.
+            if task.status not in FINAL:
+                task.failure_reason = "internal_error"
+                task.status = "failed"
+                send_desktop_notification(self.t("app"), self.t("internal_error", task.task_id))
+            raise
+
+    def _send_attempt(self, task):
         tid = task.task_id
         thread = task.thread
         short_id = thread["id"][:8]
 
         def finish(status, key, *args):
+            task.failure_reason = None if status in ("done", "in_cli") else key
             task.status = status
-            send_desktop_notification(self.t("app") + " · " + self.t(status), self.t(key, *args))
+            if key in ERROR_CODES:
+                message = f"#{tid} · {error_text(key, self.lang)}"
+            else:
+                message = self.t(key, *args)
+            send_desktop_notification(self.t("app") + " · " + self.t(status), message)
 
         codex = find_codex_executable()
         if not codex:
             finish("failed", "cli_lost", tid)
             return
+
+        flags = []
+
+        def validate_sender():
+            nonlocal flags
+            current = None
+            if task.identity or task.home:
+                current = get_live_auth_info(task.home)
+                if not current or not task.identity or identity(current) != task.identity or not current["is_live"]:
+                    finish("account_error", "account_changed", tid)
+                    return False
+            if thread.get("owner") or thread.get("shared_history"):
+                if not task.identity or not still_owned(thread, current, CODEX_DIR):
+                    finish("account_error", "history_changed", tid)
+                    return False
+            project = task_project(thread, task.home)
+            if project.mode == "missing_project":
+                finish("failed", "missing_project", tid)
+                return False
+            if task.project and project.directory != task.project.directory:
+                finish("failed", "history_changed", tid)
+                return False
+            if not task.open_cli:
+                flags = project_args(project, task.project)
+                if flags is None:
+                    finish("failed", "cli_config" if project.mode == "cli_config" else "cli_untrusted")
+                    return False
+            return True
+
+        cfg = getattr(self, "cfg", {})
+        if task.home and cfg.get("sync_cc_switch"):
+            sync_accounts(CODEX_DIR, OAUTH_ACCOUNTS_FILE, AUTH_JSON, only_home=task.home)
+        if not validate_sender():
+            return
+        homes = cfg.get("account_homes", ())
+        if session_locked(thread, task.home, homes):
+            result = release_writer(thread["id"], session_homes(thread, task.home, homes), is_thread_locked)
+            if result == "shared":
+                self.scheduler.wait_for_session(task)
+                return
+            if result not in ("free", "released", "desktop_released") or session_locked(thread, task.home, homes):
+                finish("failed", "cli_locked")
+                return
+            if not validate_sender():
+                return
+        task.check_after = None
+        env = account_env(system_tool_env(), task.home or (CODEX_DIR if task.identity else None))
+        if thread.get("shared_history"):
+            env["CODEX_SQLITE_HOME"] = CODEX_DIR
+        if task.open_cli:
+            try:
+                proc = open_cli(codex, thread, task.text, env)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                finish("failed", "cli_launch_error", tid)
+                return
+            # A terminal launch only confirms handoff. Never resend the message
+            # or infer delivery from when the user closes an interactive session.
+            finish("in_cli", "cli_handoff", tid)
+            if proc is not None:
+                proc.wait()
+            return
         try:
             result = subprocess.run(
-                [codex, "exec", "resume", thread["id"], task.text],
-                env=system_tool_env(),
-                cwd=thread["cwd"] if os.path.isdir(thread["cwd"]) else None,
+                [codex, "exec", "resume", *resume_provider_args(thread, env), *flags, thread["id"], "-"],
+                # Treat even "--help" and long multi-line messages as prompt text.
+                input=task.text, env=env, cwd=thread["cwd"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             )
-        except OSError:
+        except OSError as exc:
             result = None
+            reason = "cli_permission" if isinstance(exc, PermissionError) else "cli_launch_error"
         if result is not None:
             if result.returncode == 0:
                 finish("done", "sent", tid, short_id)
-                # A history write failure must never resend a successful message.
-                try:
-                    with STATE_LOCK:
-                        state = load_run_state()
-                        state[task.state_key] = int(time.time())
-                        save_run_state(state)
-                except (OSError, TypeError) as exc:
-                    send_desktop_notification(self.t("app"), self.t("state_error", str(exc)))
                 return
-            error = result.stderr.strip()
-            if "already has an active writer" in error or "thread-store conflict" in error:
-                finish("failed", "conflict", short_id)
+            reason = classify_error(result.stderr)
+            if reason in ("cli_provider", "cli_locked", "cli_credits", "cli_untrusted"):
+                finish("provider_error" if reason == "cli_provider" else "failed", reason)
                 return
         if task.attempts <= task.max_retries:
             self.scheduler.retry(task)
         else:
-            finish("failed", "exhausted", tid, task.max_retries + 1)
+            finish("failed", reason, tid)
 
     def _on_close(self):
         self.scheduler.close()

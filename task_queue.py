@@ -6,7 +6,10 @@ import time
 import tkinter as tk
 from tkinter import font, ttk
 
-from desktop_style import FACE, GREEN, INK, MUTED, PRIMARY, RED, SELECT, STRIPE
+from context_menu import TaskMenu
+from desktop_style import GREEN, MUTED, PRIMARY, RED, STRIPE
+
+FAILURES = {"failed", "account_error", "provider_error"}
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,7 @@ class QueueRow:
     active: bool
     urgent: bool
     busy: bool
+    has_error: bool = False
 
 
 class TaskQueue(ttk.Frame):
@@ -41,9 +45,7 @@ class TaskQueue(ttk.Frame):
         self.on_select = app._queue_buttons
         self.on_open = app.edit_selected_task
         self.app = app
-        self.menu = tk.Menu(self, tearoff=False, font=app.body, background=FACE, foreground=INK,
-                            activebackground=SELECT, activeforeground="white", activeborderwidth=0,
-                            borderwidth=2, relief="raised")
+        self.menu = TaskMenu(self, app)
         for name, command in (("edit", self.on_open), ("duplicate", app.duplicate_selected_task),
                               ("copy", app.copy_selected_message)):
             self.menu.add_command(command=command, image=app.ui.icons[name], compound="left")
@@ -57,8 +59,12 @@ class TaskQueue(ttk.Frame):
         self.offset = 0
         self.row_height = p(49)
         self.icons = app.ui.states
-        self.digits = [font.Font(family=app.families["en"], size=-p(size), weight="bold")
-                       for size in (20, 18, 16, 14, 12)]
+        self.digits = [font.Font(root=self, family=app.number_family, size=-p(size), weight="bold")
+                       for size in (21, 18, 16, 14, 12)]
+        self.queue_name = font.Font(root=self, family=app.content_family, size=-p(14), weight="bold")
+        self.queue_text = font.Font(root=self, family=app.content_family, size=-p(12))
+        self.queue_unit = font.Font(root=self, family=app.content_family, size=-p(12), weight="bold")
+        self.queue_time = font.Font(root=self, family=app.number_family, size=-p(12))
         self.clock_layout = lru_cache(maxsize=64)(self._clock_layout)
         self.small, self.emphasis, self.latin = app.small, app.emphasis, app.latin
         self.fit = lru_cache(maxsize=512)(self._fit)
@@ -83,7 +89,7 @@ class TaskQueue(ttk.Frame):
         self.body.grid(row=1, column=0, sticky="nsew")
         self.scroll = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
         self.body.bind("<Configure>", self._layout_columns)
-        self.body.bind("<Button-1>", self._click)
+        self.body.bind("<Button-1>", self._select_or_inspect)
         self.body.bind("<Double-Button-1>", self._activate)
         self.body.bind("<Return>", self.on_open)
         self.body.bind("<F2>", self.on_open)
@@ -114,11 +120,12 @@ class TaskQueue(ttk.Frame):
         dark_selection = sum(self.winfo_rgb(self.highlight)) < sum(self.winfo_rgb(self.highlight_text))
         self.muted = "#c0c0c0" if dark else MUTED
         self.alternate = "#2b2e33" if dark else STRIPE
-        self.rule = "#484848" if dark else "#d9dfe8"
+        self.rule = "#484848" if dark else "#e0e6ee"
         self.urgent = "#ffbf75" if dark else "#b44c00"
-        self.selected_urgent = "#ffdf8c" if dark_selection else "#702b00"
+        self.finished_ink = self.muted if dark else "#68778a"
+        self.selected_urgent = "#ffdf8c" if dark_selection else "#a64300"
         self.alert = "#ff9084" if dark else RED
-        self.state_ink = {"failed": self.alert}
+        self.state_ink = dict.fromkeys(FAILURES, self.alert)
         if not dark:
             self.state_ink.update(sending=PRIMARY, done=GREEN, retrying="#914700")
         self.body.configure(background=self.paper)
@@ -201,7 +208,8 @@ class TaskQueue(ttk.Frame):
             self.minimums.append(max(self.p(minimum), label.winfo_reqwidth()))
         self.status_text = {key: t(key) for key in self.icons if key != "warning"}
         self.warning_text = t("lock_title")
-        self.status_width = max((self.emphasis if key == "failed" else self.small).measure(text)
+        self.inspect_text = t("view_error")
+        self.status_width = max((self.queue_name if key in FAILURES else self.queue_text).measure(text)
                                 for key, text in self.status_text.items())
         self.warning_width = self.emphasis.measure(self.warning_text)
         # Reserve space even while idle so a lock change never moves a column.
@@ -247,12 +255,24 @@ class TaskQueue(ttk.Frame):
         index = self.offset + event.y // self.row_height
         self.select(self.rows[index].task_id if 0 <= index < len(self.rows) else None)
 
+    def _select_or_inspect(self, event):
+        self._click(event)
+        if self.selected and event.x >= sum(self.widths[:-1]):
+            task = self.app._selected_task()
+            if task and task.status in FAILURES:
+                self.app.show_failure(task)
+                return "break"
+
     def _context_menu(self, event):
         self._click(event)
         if self.selected:
             app = self.app
             self.menu.entryconfigure(0, state="normal" if app.can_edit_selected() else "disabled")
             self.menu.delete(4, "end")
+            task = app._selected_task()
+            if task and task.failure_reason == "cli_untrusted":
+                self.menu.add_command(label=app.t("open_task_project"),
+                                      command=lambda: app.open_task_project(task))
             if app.can_remove_selected():
                 self.menu.add_command(label=app.t("remove"), command=app.remove_finished_task,
                                       image=app.ui.icons["cancel"], compound="left")
@@ -266,7 +286,6 @@ class TaskQueue(ttk.Frame):
                                       state="normal" if app.can_cancel_selected() else "disabled",
                                       command=app.cancel_selected_task, image=app.ui.icons["cancel"],
                                       compound="left")
-            # Tk owns the popup grab until dismissal. Releasing it here loses outside clicks on X11.
             self.menu.tk_popup(event.x_root, event.y_root)
         return "break"
 
@@ -304,8 +323,8 @@ class TaskQueue(ttk.Frame):
 
     def _clock_layout(self, width, lengths, units):
         """Center the number/unit pairs, shrinking only for long waits or narrow columns."""
-        gap = self.p(5)
-        label_widths = [self.small.measure(unit) + self.p(1) for unit in units]
+        gap = self.p(6)
+        label_widths = [self.queue_unit.measure(unit) + self.p(3) for unit in units]
         for face in self.digits:
             digit = max(map(face.measure, "0123456789"))
             total = sum(lengths)*digit + sum(label_widths) + gap*(len(units)-1)
@@ -318,13 +337,13 @@ class TaskQueue(ttk.Frame):
             x += length*digit + label_width + gap
         return face, offsets
 
-    def _paint_time(self, paint, row, left, center, muted, selected):
+    def _paint_time(self, paint, row, left, center, ink, muted, selected):
         parts = row.countdown
         units = self.units[4-len(parts):]
         # Reserve two digits per unit so 10 → 9 does not shift the rest of the clock.
         lengths = tuple(max(2, len(part)) for part in parts)
         face, offsets = self.clock_layout(self.widths[1], lengths, units)
-        color = self.ink if row.active and not selected else muted
+        color = ink
         if row.urgent:
             color = self.selected_urgent if selected else self.urgent
         top = center - self.p(8)
@@ -334,20 +353,20 @@ class TaskQueue(ttk.Frame):
             paint(self.body.create_text, split, top, anchor="e", tags="countdown",
                   text=parts[i] if i < len(parts) else "", font=face, fill=color)
             paint(self.body.create_text, split+self.p(1), top+self.p(2), anchor="w", tags="unit",
-                  text=units[i] if i < len(parts) else "", font=self.small, fill=color)
+                  text=units[i] if i < len(parts) else "", font=self.queue_unit, fill=color if row.urgent else muted)
         y = center + self.p(11)
         paint(self.body.create_text, left + self.widths[1]//2, y, text=row.scheduled,
-              font=self.latin, fill=muted, tags="time")
+              font=self.queue_time, fill=muted, tags="time")
 
     def _paint_status(self, paint, row, middle, center, ink, selected):
         c, p = self.body, self.p
-        y = center - p(9) if row.busy else center
+        y = center - p(9) if row.busy or row.has_error else center
         left = middle - (self.status_width + p(21)) // 2
         paint(c.create_image, left, y, anchor="w", tags="status_icon", image=self.icons[row.status])
-        failed = row.status == "failed"
+        failed = row.status in FAILURES
         paint(c.create_text, left+p(21), y, anchor="w", tags="status", text=self.status_text[row.status],
-              font=self.emphasis if failed else self.small,
-              fill=ink if selected else self.state_ink.get(row.status, ink))
+              font=self.queue_name if failed else self.queue_text,
+              fill=ink if selected else self.state_ink.get(row.status, self.muted))
 
         # Keep both items so a lock change only updates this cell.
         visibility = "normal" if row.busy else "hidden"
@@ -355,9 +374,13 @@ class TaskQueue(ttk.Frame):
         y = center + p(10)
         paint(c.create_image, left, y, anchor="w", tags="warning_icon",
               image=self.icons["warning"], state=visibility)
-        paint(c.create_text, left+p(21), y, anchor="w", text=self.warning_text if row.busy else "",
-              font=self.emphasis, fill=self.selected_urgent if selected else self.alert,
-              state=visibility, tags="warning")
+        if row.has_error:
+            paint(c.create_text, middle, y, anchor="center", text=self.inspect_text,
+                  font=self.small, fill=ink if selected else self.alert, state="normal", tags="warning")
+        else:
+            paint(c.create_text, left+p(21), y, anchor="w", text=self.warning_text if row.busy else "",
+                  font=self.emphasis, fill=self.selected_urgent if selected else self.alert,
+                  state=visibility, tags="warning")
 
     def _draw(self, event=None):
         c, p = self.body, self.p
@@ -416,20 +439,22 @@ class TaskQueue(ttk.Frame):
             selected = row.task_id == self.selected
             bg = self.highlight if selected else (self.alternate if (i+self.offset) % 2 else self.paper)
             muted = self.highlight_text if selected else self.muted
-            ink = self.ink if row.active and not selected else muted
+            ink = self.ink if row.active else self.finished_ink
+            if selected:
+                ink = self.highlight_text
             paint(c.create_rectangle, 0, y, w, y+self.row_height, fill=bg, outline="", tags="row")
             center = y + self.row_height // 2
             paint(c.create_text, x[1]//2, center, text=row.task_id, font=self.latin, fill=muted)
-            self._paint_time(paint, row, x[1], center, muted, selected)
+            self._paint_time(paint, row, x[1], center, ink, muted, selected)
             paint(c.create_line, x[2]-1, y, x[2]-1, y+self.row_height,
                   fill=bg if selected else self.rule)
             paint(c.create_text, x[3]+p(10), center, anchor="w", tags="account", font=self.latin,
                   text=self.fit("latin", row.account, self.widths[3]-p(20)), fill=muted)
             width = self.widths[2] - p(20)
-            paint(c.create_text, x[2]+p(10), center-p(9), anchor="w", tags="session",
-                  text=self.fit("emphasis", row.session, width), font=self.emphasis, fill=ink)
+            paint(c.create_text, x[2]+p(10), center-p(10), anchor="w", tags="session",
+                  text=self.fit("queue_name", row.session, width), font=self.queue_name, fill=ink)
             paint(c.create_text, x[2]+p(10), center+p(10), anchor="w", tags="message",
-                  text=self.fit("small", row.message, width), font=self.small, fill=muted)
+                  text=self.fit("queue_text", row.message, width), font=self.queue_text, fill=muted)
             self._paint_status(paint, row, (x[-2]+x[-1])//2, center, ink, selected)
             paint(c.create_line, 0, y+self.row_height-1, w, y+self.row_height-1,
                   fill=bg if selected else self.rule)

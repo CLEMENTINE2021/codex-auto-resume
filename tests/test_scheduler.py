@@ -114,7 +114,9 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(gui, "find_codex_executable", return_value="fake"), \
              patch.object(gui, "send_desktop_notification", side_effect=lambda *a: self.sent.put(a)), \
              patch.object(subprocess, "run") as run:
-            for error, attempts in (("offline", 3), ("thread-store conflict", 1)):
+            for error, attempts in (("offline", 3), ("thread-store conflict", 1),
+                                    ("Not inside a trusted directory", 1),
+                                    ("ERROR: Your workspace is out of credits.", 1)):
                 run.reset_mock()
                 run.return_value = subprocess.CompletedProcess([], 1, "", error)
                 t = task("retry", time.time(), retries=2, delay=.03)
@@ -122,3 +124,94 @@ class SchedulerTests(unittest.TestCase):
                 self.sent.get(timeout=4)
                 self.assertEqual(t.status, "failed")
                 self.assertEqual(run.call_count, attempts)
+
+    def test_shared_server_wait_preserves_attempt_deadline_and_fifo(self):
+        first = task("same", self.now)
+        second = task("same", self.now)
+        other = task("other", self.now)
+        self.scheduler.submit(first)
+        self.assertIs(self.sent.get(timeout=3), first)
+        # As in a worker, defer before releasing the running session.
+        with self.scheduler._changed:
+            self.scheduler.submit(second)
+            self.scheduler.wait_for_session(first)
+        self.scheduler.submit(other)
+        self.assertIs(self.sent.get(timeout=3), other)
+        self.assertTrue(first.waiting_for_session)
+        self.assertEqual((first.status, first.attempts, first.target_ts), ("waiting", 0, self.now))
+        self.assertTrue(second.waiting_for_session)
+        self.now += 5
+        self.scheduler.submit(task("later", self.now + 30))
+        self.assertIs(self.sent.get(timeout=3), first)
+        self.assertIs(self.sent.get(timeout=3), second)
+        self.assertEqual(first.attempts, 1)
+        self.scheduler.wait_for_session(second)
+        self.assertTrue(self.scheduler.cancel(second))
+        self.assertNotIn(second, self.scheduler._pending)
+
+    def test_same_session_waits_while_both_accounts_and_other_sessions_run(self):
+        gate = threading.Event()
+        def send(item):
+            self.sent.put(item.task_id)
+            if item.task_id != "next":
+                gate.wait(5)
+
+        scheduler = TaskScheduler(send, clock=lambda: self.now)
+        self.addCleanup(scheduler.close)
+        self.addCleanup(gate.set)
+        def submit(label, home, session):
+            t = ScheduledTask(label, home, {"id": session}, "hello", self.now, 0, 5, home=home)
+            scheduler.submit(t)
+            return t
+
+        submit("first", "A", "1")
+        self.assertEqual(self.sent.get(timeout=2), "first")
+        waiting = submit("next", "A", "1")
+        cancelled = submit("cancelled", "A", "1")
+        submit("other session", "A", "2")
+        submit("other account", "B", "1")
+        self.assertEqual({self.sent.get(timeout=2) for _ in range(2)}, {"other session", "other account"})
+        self.assertTrue(waiting.waiting_for_session)
+        self.assertEqual(waiting.attempts, 0)
+        self.assertTrue(scheduler.cancel(cancelled))
+        gate.set()
+        self.assertEqual(self.sent.get(timeout=2), "next")
+        self.assertFalse(waiting.waiting_for_session)
+        self.assertEqual(waiting.attempts, 1)
+
+    def test_new_work_wakes_timer_behind_a_blocked_session(self):
+        gate = threading.Event()
+        first = task("busy", self.now)
+        second = task("busy", self.now)
+
+        def send(item):
+            self.sent.put(item)
+            if item is first:
+                gate.wait(5)
+
+        scheduler = TaskScheduler(send, clock=lambda: self.now)
+        self.addCleanup(scheduler.close)
+        self.addCleanup(gate.set)
+        scheduler.submit(first)
+        self.assertIs(self.sent.get(timeout=2), first)
+        scheduler.submit(second)
+        deadline = time.monotonic() + 2
+        while not second.waiting_for_session and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(second.waiting_for_session)
+        other = task("other", self.now)
+        scheduler.submit(other)
+        self.assertIs(self.sent.get(timeout=2), other)
+        gate.set()
+        self.assertIs(self.sent.get(timeout=2), second)
+
+    def test_worker_exception_releases_session_and_marks_failure(self):
+        item = task("broken", self.now)
+        item.status = "sending"
+        self.scheduler._running.add(item.session_key)
+        with patch.object(self.scheduler, "_send", side_effect=ValueError("bad argument")):
+            with self.assertRaises(ValueError):
+                self.scheduler._dispatch(item)
+        self.assertEqual(item.status, "failed")
+        self.assertNotIn(item.session_key, self.scheduler._running)
+        self.assertFalse(self.scheduler._pending)
